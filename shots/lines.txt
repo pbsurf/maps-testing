@@ -1,0 +1,12 @@
+# line rendering (polyline joins, caps, dashes): curvy steps, hairpins, piste chevrons, widened so joins are
+#  easy to see; use w/ `shots.py run testing/shots/lines.txt --out DIR --base`
+scene layers.transportation.paths.draw.lines.width 12px
+scene layers.transportation.paths.steps.draw.lines.width 24px
+scene layers.transportation.piste.piste_lines.draw.lines.width 16px
+# curvy steps around Square Louise Michel
+view montmartre-steps 2.3431 48.8851 18.5
+view montmartre-steps-z19 2.3431 48.8851 19.5
+# Arinsal ski piste hairpins w/ chevrons
+view arinsal-hairpins 1.4807 42.5703 17
+# El Tarter black/blue pistes
+view eltarter-pistes 1.6575 42.5630 17

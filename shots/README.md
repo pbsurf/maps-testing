@@ -1,0 +1,44 @@
+# Before/after screenshots
+
+`shots.py` drives the real app (`ascend --automation`, see `app/src/automation.cpp`) under Xvfb to take
+screenshots of a list of views w/ one or two builds, and compares them. Run from the `styluslabs/maps` root.
+
+```sh
+# baseline: build a rev in a git worktree (../explore-base by default, own build dir, incremental)
+testing/shots/shots.py base                         # maps HEAD + current tangram-es HEAD
+testing/shots/shots.py base --tangram-rev 03cc9974  # e.g. tangram before a change
+# screenshots w/ baseline (a) and current build (b, default build/Release/ascend), compared
+testing/shots/shots.py run testing/shots/lines.txt --out /tmp/shots --base
+# or any one or two executables
+testing/shots/shots.py run testing/shots/lines.txt --out /tmp/shots build/Debug/ascend
+```
+
+Output in `--out`: `a/NAME.png`, `b/NAME.png`, and for views that differ `NAME-cmp.png` (a | b | a dimmed
+w/ differing pixels in red), plus `report.txt` (also printed): differing pixels per view and the grid cells
+(`--cell`, default 50 px) w/ the most. `a/app.log`, `b/app.log` are the app logs.
+
+## View files
+
+App automation commands (see `testing/uidrive.sh <fifo> help`), one per line, applied in order, plus
+`view NAME LNG LAT ZOOM [ROTATION TILT]` (degrees): set camera, `wait complete`, save `NAME.png`. E.g. `scene`
+updates replace editing scene files; they apply to the views after them, and are kept across `source`.
+
+- `lines.txt`: line rendering (polyline joins, caps, dashes) - curvy steps in Montmartre, piste hairpins and
+  chevrons in Andorra, w/ steps, paths and pistes widened.
+
+## Notes
+
+- The two builds run in parallel, each on its own Xvfb display (`--size`, default 1600x1000, gives an 800x900
+  window) and test folder (`--test-dir`, default `build/shots/{a,b}`): everything but the tile cache is deleted
+  before each run, so runs start w/ default config and map sources; the cache keeps later runs fast.
+- 3D terrain is off (`--terrain_3d.enabled false`, which also skips the prompt on the first tilted view);
+  `--terrain3d` turns it on.
+- Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images
+  except for contour elevation labels placed differently (0.1% of pixels at El Tarter). Run A/A first to see
+  the noise for a view list.
+- `base` symlinks the worktree's submodules (third-party deps, `assets/shared`, tangram's deps) and
+  `styluslabs` to the current checkout, and warns when a symlinked submodule isn't at the commit the rev
+  records (submodules replaced by `styluslabs/` are skipped). Plain `git status` in the worktree fails
+  ("expected submodule path ... not to be a symbolic link"); use `git status --ignore-submodules=all`.
+  tangram-es gets its own worktree, at `--tangram-rev` or the current tangram-es HEAD (the gitlink in
+  the maps repo is often behind). The maps rev needs `app/src/automation.cpp` (c3ef84a or later).

@@ -6,6 +6,7 @@ Tests and benchmarks for Ascend Maps (repo `pbsurf/maps-testing`, a submodule of
 | folder | what | run |
 |---|---|---|
 | `bench/` | headless benchmark replay of the app's scene over a fixed tile fixture: callgrind (with counters) and memory per phase (see `bench/README.md`) | `make -f testing/bench.mk`, then `testing/bench/bench.py` |
+| `shots/` | before/after screenshots of the real app (under Xvfb, `--automation`) for a list of views, w/ a baseline build from a git worktree; diff images and report (see `shots/README.md`) | `testing/shots/shots.py` |
 | `plugins/` | tests for the JS plugins in `assets/plugins`, run with duktape; optional live API data via `fetch-data.sh` (not committed) | `make -C testing/plugins` |
 
 ## What lives where
