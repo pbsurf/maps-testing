@@ -1,0 +1,4 @@
+# tilted views w/ 3D terrain: run w/ `shots.py run testing/shots/regression-3d.txt --terrain3d ...`
+view arinsal-tilt 1.4807 42.5703 16 30 50
+view envalira-tilt 1.7200 42.5450 15 200 60
+view etoile-tilt 2.2950 48.8738 16 0 60

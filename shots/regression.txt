@@ -1,0 +1,19 @@
+# general line rendering regression views (normal scene widths, default bike/hike source); see also
+#  regression-3d.txt (tilted, w/ --terrain3d) and lines.txt (widened steps/paths/pistes)
+# roads w/ outlines (casing reuses fill mesh), Place de l'Etoile curves
+view etoile-z17 2.2950 48.8738 17
+# round caps on roads at z18+, short segments
+view montmartre-streets-z19 2.3405 48.8867 19
+# dense city at mid and low zoom (lines narrower than segments, many tile edges)
+view paris-z15 2.3470 48.8530 15
+view paris-z13 2.3500 48.8600 13
+# motorway interchange (tight curves, bridges/tunnels w/ outlines)
+view chapelle-interchange-z16 2.3600 48.8990 16
+# runways: square caps
+view cdg-runways-z14 2.5479 49.0097 14
+# mountain roads w/ hairpins, trails, contour lines, rivers
+view envalira-hairpins-z15 1.7200 42.5450 15
+view andorra-trails-z15 1.5200 42.5500 15
+view andorra-valley-z13 1.5300 42.5100 13
+# boundaries and polygon outlines at low zoom
+view andorra-z10 1.5500 42.5500 10

@@ -142,11 +142,13 @@ def parse_views(path):
     return steps
 
 
-def capture(exe, steps, outdir, test_dir, args, errors):
+def capture(exe, steps, outdir, test_dir, args, errors, netfail):
     os.makedirs(outdir, exist_ok=True)
-    app = App(exe, test_dir, args.size, args.terrain3d, os.path.join(outdir, "app.log"))
+    logpath = os.path.join(outdir, "app.log")
+    app = App(exe, test_dir, args.size, args.terrain3d, logpath)
     try:
         for cmd, name in steps:
+            logpos = os.path.getsize(logpath)
             status, out = app.send(cmd)
             if status != "ok":
                 errors.append(f"{exe}: {cmd}: {status} {out}")
@@ -160,6 +162,14 @@ def capture(exe, steps, outdir, test_dir, args, errors):
             if status != "ok":
                 errors.append(f"{exe}: {name}: screenshot: {status}")
             log(f"{outdir}/{name}.png")
+            # failed tile loads (e.g. network timeouts w/ cold cache) leave tiles missing in a "complete" view
+            app.logf.flush()
+            with open(logpath, errors="replace") as f:
+                f.seek(logpos)
+                failed = [l for l in f.read().splitlines() if "networkDataSource" in l and "for URL" in l]
+            if failed:
+                netfail[name] = netfail.get(name, 0) + len(failed)
+                errors.append(f"{exe}: {name}: {len(failed)} failed tile loads (see {logpath}), e.g.\n  {failed[0]}")
     finally:
         app.close()
 
@@ -218,12 +228,13 @@ def cmd_run(args):
     for label, exe in zip(labels, exes):
         log(f"{label}: {exe} ({time.ctime(os.path.getmtime(exe))})")
     errors = []
+    netfail = {}  # view name: failed tile loads
     threads = []
     for label, exe in zip(labels, exes):
         test_dir = os.path.join(args.test_dir, label)
         def target(exe=exe, label=label, test_dir=test_dir):
             try:
-                capture(exe, steps, os.path.join(args.out, label), test_dir, args, errors)
+                capture(exe, steps, os.path.join(args.out, label), test_dir, args, errors, netfail)
             except SystemExit as e:  # die() in thread only ends the thread
                 errors.append(str(e))
         t = threading.Thread(target=target)
@@ -245,7 +256,8 @@ def cmd_run(args):
                 continue
             ndiff, total, regions = res
             report.append(f"{name}: {ndiff} differing pixels ({100.0*ndiff/total:.2f}%)"
-                          + (f" -> {name}-cmp.png" if ndiff else ""))
+                          + (f" -> {name}-cmp.png" if ndiff else "")
+                          + (f" - UNRELIABLE: {netfail[name]} failed tile loads, rerun" if name in netfail else ""))
             for n, (x0, y0, x1, y1) in regions:
                 report.append(f"  {n:6d} px in x {x0}-{x1}, y {y0}-{y1}")
     if errors:
