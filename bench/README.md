@@ -160,6 +160,21 @@ Debugging tools for finding where two runs diverge (diff the files from two runs
 - `proxy_raster_lookups`: `RasterSource::getTexture` calls from `TileManager::updateTileSet` (raster
   lookups for tiles without their exact raster)
 
+## A/B between revisions
+
+For changes that can't be a runtime switch (see Patches), build the replay in a git worktree of the base
+revision. `testing/shots/shots.py base` sets one up (`../explore-base` by default, w/ its own tangram-es
+worktree at `--tangram-rev`, and `testing/` linked to this checkout), then:
+
+    testing/shots/shots.py base --tangram-rev BASE_REV       # once; later runs update the worktree
+    (cd ../explore-base && make -f testing/bench.mk && testing/bench/bench.py perf --fixture FIXTURE --out A)
+    make -f testing/bench.mk && testing/bench/bench.py perf --fixture FIXTURE --out B
+    testing/bench/bench.py compare A B                       # also for memory and callgrind summaries
+
+Runs on one fixture must be sequential (the fixture is locked during a run). `compare` lists each phase's
+fields that changed; fields that vary between runs (cycles, cache misses, times, RSS) are only flagged
+above 2%, and `--all` lists everything.
+
 ## Patches
 
 Tangram has no benchmark-only code. Diagnostics and A/B switches are patches in `patches/`, applied to
@@ -221,7 +236,7 @@ vs 632), while a callgrind run was starting alongside. Not reproduced since; if 
   `VALGRIND_MONITOR_COMMAND("detailed_snapshot <phase>.massif")`, the same pattern as the callgrind phase
   dumps; heaptrack is faster but can't split by phase. More memory fields: `sqlite3_memory_used()` (mbtiles
   cache) and the font atlas size.
-- **General A/B:** two persistent git worktrees (base and test) with their own build directories, so each
+- **General A/B (worktree done, see A/B between revisions):** two persistent git worktrees (base and test) with their own build directories, so each
   comparison only recompiles changed files; ccache (`CCACHE_BASEDIR`, plus `CCACHE_NOHASHDIR` for `-g`
   builds) and mold/lld would speed this up. For small focused changes, prefer a patch with a runtime
   switch (see Patches): no rebuild, and no noise from code layout.

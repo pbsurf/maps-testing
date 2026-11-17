@@ -36,6 +36,8 @@ updates replace editing scene files; they apply to the views after them, and are
 - Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images
   except for contour elevation labels placed differently (0.1% of pixels at El Tarter). Run A/A first to see
   the noise for a view list.
+- `base` also links `testing/` to this checkout, so the bench replay can be built in the worktree for
+  performance A/B (see `../bench/README.md`, "A/B between revisions").
 - `base` symlinks the worktree's submodules (third-party deps, `assets/shared`, tangram's deps) and
   `styluslabs` to the current checkout, and warns when a symlinked submodule isn't at the commit the rev
   records (submodules replaced by `styluslabs/` are skipped). Plain `git status` in the worktree fails

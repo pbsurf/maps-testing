@@ -338,7 +338,9 @@ def cmd_base(args):
     # other submodules (third-party deps, assets/shared) and untracked folders the build uses are linked to
     #  the current checkout; styluslabs libs come from the (untracked) styluslabs symlink if present (see
     #  make/shared.mk)
-    skip = ["tangram-es", "testing"]
+    # testing is linked too, so the bench replay can be built and run in the worktree (against its tangram):
+    #  cd <worktree> && make -f testing/bench.mk && testing/bench/bench.py ...
+    skip = ["tangram-es"]
     if os.path.lexists("styluslabs"):  # used by the build instead of these submodules
         skip += ["deps/" + d for d in os.listdir("styluslabs") if os.path.isdir(os.path.join("deps", d))]
     link_submodules(".", wt, args.rev, skip=skip)

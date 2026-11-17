@@ -8,6 +8,8 @@
   bench.py memory --fixture DIR --out OUTDIR      native runs (memory, counters) + summary.json
   bench.py perf --fixture DIR --out OUTDIR        native runs: per-phase hardware counters (and with
                                                   --top N, sampled top functions) + summary.json
+  bench.py compare A B                            per-phase changes from summary A to B (same mode); with
+                                                  --all, also unchanged fields
 """
 
 import argparse
@@ -383,6 +385,64 @@ def cmd_perf(args):
             print(f"    {fn['cycles_pct']:5.1f}%  {fn['function'][:110]}")
     return 0
 
+# fields not compared (timestamps, run spread, not per-phase results)
+COMPARE_SKIP = {"t_start", "t_end", "instructions_range_pct", "cycles_range_pct", "file"}
+# fields that vary between runs (median of a few runs): changes below this percentage are not flagged
+COMPARE_NOISY_PCT = 2.0
+
+
+def summary_phases(path):
+    """{phase: {field: number}} from a callgrind, memory or perf summary.json (or the folder containing it)"""
+    if os.path.isdir(path):
+        path = os.path.join(path, "summary.json")
+    with open(path) as f:
+        summary = json.load(f)
+    phases = summary["phases"]
+    if isinstance(phases, list):  # memory mode
+        phases = {p["phase"]: p for p in phases}
+    out = {}
+    for name, p in phases.items():
+        out[name] = {k: v for k, v in p.items()
+                     if isinstance(v, (int, float)) and not isinstance(v, bool) and k not in COMPARE_SKIP}
+        if p.get("nondeterministic"):
+            out[name]["__nondeterministic"] = p["nondeterministic"]
+    return summary, out
+
+
+def cmd_compare(args):
+    sa, pa = summary_phases(args.a)
+    sb, pb = summary_phases(args.b)
+    fa, fb = sa.get("fixture", {}).get("id"), sb.get("fixture", {}).get("id")
+    if fa != fb:
+        print(f"WARNING: different fixtures ({fa} vs {fb})")
+    noisy = NOISY_FIELDS | {"cycles", "main_cycles", "tile_worker_cycles", "ipc", "branch_misses", "llc_misses",
+                            "l1d_misses"}
+    print(f"{'phase':16s} {'field':24s} {'A':>16s} {'B':>16s} {'change':>9s}")
+    flagged = 0
+    for name in list(pa) + [n for n in pb if n not in pa]:
+        if name not in pa or name not in pb:
+            print(f"{name:16s} only in {'B' if name not in pa else 'A'}")
+            continue
+        for k in pa[name]:
+            if k.startswith("__") or k not in pb[name]:
+                continue
+            a, b = pa[name][k], pb[name][k]
+            pct = (b - a) / abs(a) * 100 if a else (0.0 if b == a else float("inf"))
+            thresh = COMPARE_NOISY_PCT if k in noisy else 0.0
+            changed = abs(pct) > thresh
+            if changed:
+                flagged += 1
+            if changed or args.all:
+                note = "" if k not in noisy else " (noisy)"
+                fmt = (lambda v: f"{v:,.0f}") if max(abs(a), abs(b)) >= 1000 else (lambda v: f"{v:.4g}")
+                print(f"{name:16s} {k:24s} {fmt(a):>16s} {fmt(b):>16s} {pct:+8.2f}%{note}")
+        for side, p in (("A", pa[name]), ("B", pb[name])):
+            if "__nondeterministic" in p:
+                print(f"{name:16s} {side} nondeterministic: {', '.join(p['__nondeterministic'])}")
+    print(f"{flagged} changed fields (noisy fields flagged above {COMPARE_NOISY_PCT}%)")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -402,11 +462,15 @@ def main():
         if name == "perf":
             sp.add_argument("--top", type=int, default=0,
                             help="also sample with perf record and report the top N functions by self cycles per phase")
+    cp = sub.add_parser("compare")
+    cp.add_argument("a", help="summary.json (or its folder) of the baseline run")
+    cp.add_argument("b", help="summary.json (or its folder) of the test run")
+    cp.add_argument("--all", action="store_true", help="also list unchanged fields")
     args = ap.parse_args()
     global WORKERS
-    WORKERS = args.workers
+    WORKERS = getattr(args, "workers", "1")
     rc = {"fetch": cmd_fetch, "id": cmd_id, "prune": cmd_prune, "callgrind": cmd_callgrind,
-          "memory": cmd_memory, "perf": cmd_perf}[args.cmd](args)
+          "memory": cmd_memory, "perf": cmd_perf, "compare": cmd_compare}[args.cmd](args)
     sys.exit(rc if isinstance(rc, int) else 0)
 
 
