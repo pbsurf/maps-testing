@@ -34,7 +34,8 @@ function addBookmark(list, osm_id, name, props, notes, lnglat, date_created, dat
 }
 function addRouteGPX(gpx) { appCalls.push(["addRouteGPX", gpx]); }
 function addRoutePolyline(mode, polyline, precision) { appCalls.push(["addRoutePolyline", mode, polyline, precision]); }
-function addRouteStep(instr, idx) { appCalls.push(["addRouteStep", instr, idx]); }
+function addRoutePoints(coords, times) { appCalls.push(["addRoutePoints", coords, times]); }
+function addRouteStep(instr, idx, turn, street) { appCalls.push(["addRouteStep", instr, idx, turn, street]); }
 // scene/config values keyed by YAML path (e.g. "config.foo.bar"); app returns "" for missing values
 var sceneValues = {};
 function readSceneValue(path) { return path in sceneValues ? sceneValues[path] : ""; }

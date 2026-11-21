@@ -130,7 +130,7 @@ int main(int argc, char** argv)
       res.error.c_str(), res.pts.size(), res.pts.empty() ? 0 : res.pts.back().dist,
       res.pts.empty() ? 0 : res.pts.back().time, up, down, nload, nelev, ms, loadMs);
   for(auto& s : res.steps)
-    fprintf(stderr, "  [%d %.0fm] %s\n", s.idx, res.pts[s.idx].dist, s.instr.c_str());
+    fprintf(stderr, "  [%d %.0fm] %s: %s\n", s.idx, res.pts[s.idx].dist, s.turn.c_str(), s.street.c_str());
   printf("{\"type\":\"LineString\",\"coordinates\":[");
   for(size_t i = 0; i < res.pts.size(); ++i)
     if(std::isnan(res.pts[i].elev)) printf("%s[%.6f,%.6f]", i ? "," : "", res.pts[i].lng, res.pts[i].lat);

@@ -9,7 +9,8 @@ DUKRUN=../../build/plugin-tests/dukrun
 [ -x "$DUKRUN" ] || { echo "build dukrun first: make"; exit 1; }
 mkdir -p data
 
-fetch() {  # fetch <test> <url substring> <file>
+fetch() {  # fetch <test> <url substring> <file>; existing files are kept (tests use them instead of requesting)
+  [ -f "$3" ] && { echo "$3 exists (delete to refresh)"; return; }
   line=$(PRINT_REQUESTS=1 "$DUKRUN" app-stubs.js $(ls ../../assets/plugins/*.js | sort) "$1" 2>/dev/null \
     | grep "^REQUEST" | grep -F "$2" | head -n 1)
   [ -n "$line" ] || { echo "no request matching $2 from $1"; exit 1; }
@@ -21,3 +22,5 @@ fetch() {  # fetch <test> <url substring> <file>
 }
 
 fetch test-wikipedia-search.js "query.wikidata.org/sparql" data/wikidata-strasbourg.json
+fetch test-routing.js "valhalla1.openstreetmap.de/route" data/valhalla-strasbourg.json
+fetch test-routing.js "profile=trekking" data/brouter-strasbourg.json
