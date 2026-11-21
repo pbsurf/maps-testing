@@ -1,5 +1,5 @@
 // tests for routing plugins (valhalla-osmde.js, brouter.js): route steps passed to addRouteStep() as maneuver
-//  keyword (route-icons sprite name) + street; run with `make` (VERBOSE=1 to list steps)
+//  keyword + street (keywords checked against default scene's route-icons sprites, named after them); run with `make` (VERBOSE=1 to list steps)
 // - fixed cases: small responses written inline
 // - live data: data/valhalla-strasbourg.json, data/brouter-strasbourg.json from fetch-data.sh (not committed;
 //   skipped if missing); only checks that hold for any route are applied
@@ -7,7 +7,7 @@
 // "Route to Campus Centre" test route (HANDOFF-routesteps.md); BRouter car-fast can't reach the end, so use bike
 const WAYPTS = [[7.7449965, 48.5927711], [7.7528269, 48.5891878], [7.7505144, 48.5898283], [7.7652740, 48.5797126]];
 
-// sprite names in route-icons.svg
+// sprite names in route-icons.svg (= maneuver keywords)
 const svg = readFile("../../assets/scenes/img/route-icons.svg");
 var sprites = {}, re = /<svg id="([^"]+)"/g, m;
 while((m = re.exec(svg))) { sprites[m[1]] = true; }
