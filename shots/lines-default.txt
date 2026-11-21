@@ -1,0 +1,12 @@
+# line rendering at default style widths (thin dashed paths, steps, tracks): w/ the width-dependent shared
+#  miter threshold, thin dashed lines share vertices at bends up to 90 deg (dash skew <= 0.5 px per side)
+# curvy steps and paths around Square Louise Michel
+view montmartre-z16 2.3431 48.8851 16
+view montmartre-z17 2.3431 48.8851 17
+view montmartre-z18 2.3431 48.8851 18
+# curvy footpaths in Parc des Buttes-Chaumont
+view buttes-chaumont-z17 2.3826 48.8809 17
+view buttes-chaumont-z18 2.3826 48.8809 18
+# hiking trails and tracks w/ switchbacks above Arinsal
+view arinsal-trails-z15 1.4807 42.5703 15
+view arinsal-trails-z16 1.4807 42.5703 16

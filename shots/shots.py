@@ -14,6 +14,7 @@ Lines starting w/ # are comments. Commands apply to the views after them (e.g. `
 
 import argparse
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -77,7 +78,9 @@ class App:
                "--test-dir", test_dir, "--terrain_3d.enabled", "true" if terrain3d else "false"]
         log("+ " + " ".join(cmd))
         self.logf = open(logfile, "w")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=subprocess.STDOUT)
+        # core dumps go to systemd-coredump (`coredumpctl list`); raise the soft limit in case this shell's is 0
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=subprocess.STDOUT,
+                                     preexec_fn=allow_core_dumps)
         deadline = time.time() + 30
         while not os.path.exists(self.out_path):
             if self.proc.poll() is not None or time.time() > deadline:
@@ -104,13 +107,22 @@ class App:
                 buf = ""
                 continue
             if self.proc.poll() is not None:
-                die(f"{self.exe} exited while running: {line}")
+                die(f"{self.exe} exited while running: {line}{self.crash_info()}")
             if time.time() > deadline:
                 die(f"no reply from {self.exe} to: {line}")
             time.sleep(0.02)
         # reply: "> command", status, output lines
         status = reply[1] if len(reply) > 1 else ""
         return status, "\n".join(reply[2:])
+
+    def crash_info(self):
+        """if app was killed by a signal (xvfb-run exits w/ 128 + signal): where to find the core dump"""
+        code = self.proc.returncode
+        if code is None or code <= 128:
+            return ""
+        exe = os.path.abspath(self.exe)
+        return (f"\nCRASHED: signal {code - 128}; core dump: `coredumpctl list {exe}`, backtrace: "
+                f"`coredumpctl debug {exe}` (then `thread apply all bt`)")
 
     def close(self):
         if self.proc.poll() is None:
@@ -122,6 +134,14 @@ class App:
                 self.proc.wait()
         self.logf.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def allow_core_dumps():
+    try:
+        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+        resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+    except (ValueError, OSError):
+        pass
 
 
 def parse_views(path):
