@@ -232,6 +232,44 @@ def compare(name, path_a, path_b, outdir, args):
     return ndiff, w*h, regions[:args.regions]
 
 
+def base_info(wt, exe):
+    """(description of base worktree revs and build time, staleness warning or None)"""
+    def rev(path):
+        sha = git("rev-parse", "--short=8", "HEAD", cwd=path, check=False) or "?"
+        dirty = git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all", cwd=path, check=False)
+        return sha + (" (modified)" if dirty else "")
+    built = os.path.getmtime(exe)
+    desc = (f"base worktree {wt}: explore {rev(wt)}, tangram-es {rev(os.path.join(wt, 'tangram-es'))},"
+            f" built {time.ctime(built)}")
+    # sources the binary was built from, per the compiler's dependency files (incl. headers and files under
+    #  folders linked to the current checkout, e.g. styluslabs/, deps/)
+    deps = set()
+    for root, _, files in os.walk(os.path.join(wt, BASE_BUILDDIR)):
+        for name in files:
+            if not name.endswith(".d"):
+                continue
+            with open(os.path.join(root, name), errors="replace") as f:
+                text = f.read().replace("\\\n", " ")
+            for line in text.splitlines():
+                if ":" in line:
+                    deps.update(line.split(":", 1)[1].split())
+    newer = []
+    for dep in deps:
+        path = dep if os.path.isabs(dep) else os.path.join(wt, dep)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue  # removed or renamed; make would fail or rebuild
+        if mtime > built:
+            newer.append((mtime, dep))
+    if not newer:
+        return desc, None
+    newer.sort(reverse=True)
+    eg = ", ".join(f"{d} ({time.ctime(m)})" for m, d in newer[:3])
+    return desc, (f"WARNING: base binary is older than {len(newer)} of its source files, e.g. {eg};"
+                  f" rebuild w/ `shots.py base` (or make in {wt}) for a consistent baseline")
+
+
 def cmd_run(args):
     steps = parse_views(args.views)
     names = [n for _, n in steps if n]
@@ -248,6 +286,10 @@ def cmd_run(args):
     labels = ["a", "b"][:len(exes)]
     for label, exe in zip(labels, exes):
         log(f"{label}: {exe} ({time.ctime(os.path.getmtime(exe))})")
+    base_desc, base_warn = base_info(args.base, exes[0]) if args.base else (None, None)
+    for line in (base_desc, base_warn):
+        if line:
+            log(line)
     errors = []
     netfail = {}  # view name: failed tile loads
     scenefail = []  # executables w/ scene load errors
@@ -266,7 +308,10 @@ def cmd_run(args):
         t.join()
     report = []
     if len(exes) == 2:
-        report.append(f"a: {exes[0]}\nb: {exes[1]}\nthreshold {args.threshold}, cell {args.cell}px\n")
+        report.append(f"a: {exes[0]}\n" + (f"   {base_desc}\n" if base_desc else "")
+                      + f"b: {exes[1]}\nthreshold {args.threshold}, cell {args.cell}px\n")
+        if base_warn:
+            report.append(base_warn + "\n")
         if scenefail:
             report.append(f"UNRELIABLE: scene load errors in {', '.join(sorted(set(scenefail)))} - rerun (see errors)\n")
         for name in names:

@@ -40,6 +40,10 @@ updates replace editing scene files; they apply to the views after them, and are
   views UNRELIABLE: e.g. a failed import of `elevation.yaml` drops hillshading, so most pixels differ. Builds
   w/ tangram-es before 3ee7e589 hit this at random (a use-after-free in `Platform::startUrlRequest()`
   corrupted import URLs, e.g. `.../build/shots/b/s`), about 1 in 8 app launches w/ two builds in parallel.
+- `run --base` doesn't rebuild the baseline: it prints the worktree's explore and tangram-es revs and build time
+  in the report, and warns if the binary is older than any of its sources (per the build's `.d` dependency
+  files, so incl. files under folders linked to the current checkout, e.g. `styluslabs/`). Rerun `base` to pick
+  up new commits (it stays at the revs it was created w/) or rebuild after edits in linked folders.
 - `base` also links `testing/` to this checkout, so the bench replay can be built in the worktree for
   performance A/B (see `../bench/README.md`, "A/B between revisions").
 - `base` symlinks the worktree's submodules (third-party deps, `assets/shared`, tangram's deps) and
