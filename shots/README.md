@@ -36,6 +36,10 @@ updates replace editing scene files; they apply to the views after them, and are
 - Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images
   except for contour elevation labels placed differently (0.1% of pixels at El Tarter). Run A/A first to see
   the noise for a view list.
+- Scene load errors in an app log (failed imports, scene updates or textures; see `SCENE_ERRORS`) mark all
+  views UNRELIABLE: e.g. a failed import of `elevation.yaml` drops hillshading, so most pixels differ. Builds
+  w/ tangram-es before 3ee7e589 hit this at random (a use-after-free in `Platform::startUrlRequest()`
+  corrupted import URLs, e.g. `.../build/shots/b/s`), about 1 in 8 app launches w/ two builds in parallel.
 - `base` also links `testing/` to this checkout, so the bench replay can be built in the worktree for
   performance A/B (see `../bench/README.md`, "A/B between revisions").
 - `base` symlinks the worktree's submodules (third-party deps, `assets/shared`, tangram's deps) and

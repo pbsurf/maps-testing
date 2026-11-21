@@ -142,10 +142,29 @@ def parse_views(path):
     return steps
 
 
-def capture(exe, steps, outdir, test_dir, args, errors, netfail):
+# scene load errors (e.g. a failed import leaves out a whole scene file, so most pixels differ)
+SCENE_ERRORS = ("importer.cpp", "Scene loading failed", "Applying SceneUpdates failed",
+                "Error retrieving URL", "Error loading texture", "Invalid texture data")
+
+
+def check_scene_errors(exe, logpath, pos, errors, scenefail):
+    """scan app log from pos for scene load errors; return new pos"""
+    with open(logpath, errors="replace") as f:
+        f.seek(pos)
+        text = f.read()
+        pos = f.tell()
+    bad = [l for l in text.splitlines() if any(e in l for e in SCENE_ERRORS)]
+    if bad:
+        scenefail.append(exe)
+        errors.append(f"{exe}: {len(bad)} scene load errors (see {logpath}), e.g.\n  {bad[0]}")
+    return pos
+
+
+def capture(exe, steps, outdir, test_dir, args, errors, netfail, scenefail):
     os.makedirs(outdir, exist_ok=True)
     logpath = os.path.join(outdir, "app.log")
     app = App(exe, test_dir, args.size, args.terrain3d, logpath)
+    scenepos = 0
     try:
         for cmd, name in steps:
             logpos = os.path.getsize(logpath)
@@ -156,6 +175,8 @@ def capture(exe, steps, outdir, test_dir, args, errors, netfail):
             if name is None:
                 continue
             status, out = app.send(f"wait complete {args.timeout}", timeout=args.timeout + 30)
+            app.logf.flush()
+            scenepos = check_scene_errors(exe, logpath, scenepos, errors, scenefail)
             if status != "ok":
                 errors.append(f"{exe}: {name}: wait complete: {status}\n{out}")
             status, out = app.send("screenshot " + os.path.abspath(os.path.join(outdir, name + ".png")))
@@ -229,12 +250,13 @@ def cmd_run(args):
         log(f"{label}: {exe} ({time.ctime(os.path.getmtime(exe))})")
     errors = []
     netfail = {}  # view name: failed tile loads
+    scenefail = []  # executables w/ scene load errors
     threads = []
     for label, exe in zip(labels, exes):
         test_dir = os.path.join(args.test_dir, label)
         def target(exe=exe, label=label, test_dir=test_dir):
             try:
-                capture(exe, steps, os.path.join(args.out, label), test_dir, args, errors, netfail)
+                capture(exe, steps, os.path.join(args.out, label), test_dir, args, errors, netfail, scenefail)
             except SystemExit as e:  # die() in thread only ends the thread
                 errors.append(str(e))
         t = threading.Thread(target=target)
@@ -245,6 +267,8 @@ def cmd_run(args):
     report = []
     if len(exes) == 2:
         report.append(f"a: {exes[0]}\nb: {exes[1]}\nthreshold {args.threshold}, cell {args.cell}px\n")
+        if scenefail:
+            report.append(f"UNRELIABLE: scene load errors in {', '.join(sorted(set(scenefail)))} - rerun (see errors)\n")
         for name in names:
             pa, pb = (os.path.join(args.out, l, name + ".png") for l in labels)
             if not (os.path.exists(pa) and os.path.exists(pb)):
@@ -257,7 +281,8 @@ def cmd_run(args):
             ndiff, total, regions = res
             report.append(f"{name}: {ndiff} differing pixels ({100.0*ndiff/total:.2f}%)"
                           + (f" -> {name}-cmp.png" if ndiff else "")
-                          + (f" - UNRELIABLE: {netfail[name]} failed tile loads, rerun" if name in netfail else ""))
+                          + (f" - UNRELIABLE: {netfail[name]} failed tile loads, rerun" if name in netfail else "")
+                          + (" - UNRELIABLE: scene load errors" if scenefail else ""))
             for n, (x0, y0, x1, y1) in regions:
                 report.append(f"  {n:6d} px in x {x0}-{x1}, y {y0}-{y1}")
     if errors:
