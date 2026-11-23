@@ -35,7 +35,9 @@ updates replace editing scene files; they apply to the views after them, and are
   `--terrain3d` turns it on.
 - Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images
   except for contour elevation labels placed differently (0.1% of pixels at El Tarter). Run A/A first to see
-  the noise for a view list.
+  the noise for a view list: label placement depends on the order tiles finish loading, so dense POI views
+  vary more (2026-11-22, `regression.txt`: A/A and B/B both 2.85% at `paris-z13`, 0.75% at `paris-z15`, all
+  POI labels).
 - Scene load errors in an app log (failed imports, scene updates or textures; see `SCENE_ERRORS`) mark all
   views UNRELIABLE: e.g. a failed import of `elevation.yaml` drops hillshading, so most pixels differ. Builds
   w/ tangram-es before 3ee7e589 hit this at random (a use-after-free in `Platform::startUrlRequest()`
