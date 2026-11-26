@@ -2,7 +2,7 @@
 
 Rough metrics for telling whether a refactor simplified code: run on both revisions and compare.
 
-    pip install lizard        # e.g. in a venv
+    pip install lizard        # installed in ~/.py313 (default python3) on the dev VM
     testing/complexity/complexity.py --json A.json     # from explore root; default: tangram tile loading code
     testing/complexity/complexity.py compare A.json B.json
 
