@@ -65,9 +65,9 @@ bool BenchPlatform::startUrlRequestImpl(const Url& _url, const HttpOptions& _opt
 
     std::string url = _url.string();
     _id = m_urlClient->addRequest(url, _options, [this, _request, url](UrlResponse&& response) {
-        if (response.error) {
+        if (!response.error.empty()) {
             ++networkFailures;
-            LOGE("Fetch failed: %s: %s", url.c_str(), response.error);
+            LOGE("Fetch failed: %s: %s", url.c_str(), response.error.c_str());
         }
         onUrlResponse(_request, std::move(response));
     });
