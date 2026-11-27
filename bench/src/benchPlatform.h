@@ -32,7 +32,7 @@ public:
 
     bool startUrlRequestImpl(const Url& _url, const HttpOptions& _options,
                              const UrlRequestHandle _request, UrlRequestId& _id) override;
-    void cancelUrlRequestImpl(const UrlRequestId _id) override;
+    bool cancelUrlRequestImpl(const UrlRequestId _id, bool _unlessReceiving) override;
 
     void setPhase(const std::string& _phase);
     const std::string& phase() const { return m_phase; }
