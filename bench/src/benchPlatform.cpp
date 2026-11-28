@@ -20,13 +20,13 @@ void BenchPlatform::shutdown() {
     Platform::shutdown();
 }
 
-bool BenchPlatform::cancelUrlRequestImpl(const UrlRequestId _id, bool _unlessReceiving) {
-    if (!m_urlClient) { return true; }
+void BenchPlatform::cancelUrlRequestImpl(const UrlRequestId _id) {
+    if (!m_urlClient) { return; }
     if (_id == UrlRequestId(-1)) {
         m_urlClient->cancelAllRequests();
-        return true;
+    } else {
+        m_urlClient->cancelRequest(_id);
     }
-    return m_urlClient->cancelRequest(_id, _unlessReceiving);
 }
 
 void BenchPlatform::setPhase(const std::string& _phase) {
