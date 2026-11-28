@@ -1,0 +1,566 @@
+diff --git a/core/include/tangram/data/tileSource.h b/core/include/tangram/data/tileSource.h
+index dbfebf7c0..400762933 100644
+--- a/core/include/tangram/data/tileSource.h
++++ b/core/include/tangram/data/tileSource.h
+@@ -5,6 +5,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -139,6 +140,16 @@ public:
+     /* DataTask no longer used by any TileTask: forget it for getDataTask() (main thread) */
+     void releaseDataTask(const DataTask& _task);
+ 
++    /* Measurement: data loaded by dropped DataTasks (DataTask::isDropped(); all TileSources) and whether it was
++     *  needed again: by reusing the DataTask while still loading or done (getDataTask()), or later, i.e. a new
++     *  DataTask for the tile (data from memory or disk cache, unless evicted) */
++    struct DropStats {
++        std::atomic_uint_fast64_t loaded{0}, loadedBytes{0}, reusedTask{0}, reusedLater{0}, reusedLaterBytes{0};
++    };
++    static DropStats dropStats;
++    /* DataTask::finishedLoading() for dropped task w/ data (any thread) */
++    void droppedTaskLoaded(const DataTask& _task);
++
+     /* ID of this TileSource instance */
+     int32_t id() const { return m_id; }
+ 
+@@ -211,6 +222,10 @@ protected:
+     // DataTasks used by TileTasks, for getDataTask()
+     std::map<TileID, std::weak_ptr<DataTask>> m_dataTasks;
+     size_t m_dataTasksSwept = 0;  // size of m_dataTasks after last removal of expired entries
++
++    // tiles loaded by dropped DataTasks and not requested since (bytes), for dropStats
++    std::map<TileID, size_t> m_droppedLoaded;
++    std::mutex m_droppedMutex;
+ };
+ 
+ }
+diff --git a/core/include/tangram/platform.h b/core/include/tangram/platform.h
+index eb96e7054..36b19ecd2 100644
+--- a/core/include/tangram/platform.h
++++ b/core/include/tangram/platform.h
+@@ -45,6 +45,24 @@ struct HttpOptions {
+     }
+ };
+ 
++// URL request counters (for measurement; UrlClient fills in all but requests and detached)
++struct UrlStats {
++    using Counter = std::atomic_uint_fast64_t;
++    Counter requests{0};  // started
++    Counter detached{0};  // cancel requested while receiving: left to complete (cancelUrlRequest())
++    // UrlClient: bytes received by detached requests before / after being detached
++    Counter detachedBytesBefore{0}, detachedBytesAfter{0};
++    Counter completed{0}, completedBytes{0};  // finished w/o error
++    Counter failed{0};  // finished w/ error (not canceled)
++    Counter connections{0};  // new connections opened (UrlClient: CURLINFO_NUM_CONNECTS)
++    Counter canceledQueued{0};  // canceled before being sent
++    Counter canceledActive{0}, canceledActiveBytes{0}, canceledActiveMs{0};  // aborted after being sent:
++    //  bytes received, msecs from cancel until request slot freed
++    // URL requested again after earlier request for it completed / was canceled before / after being sent
++    //  (only if UrlClient::Options::trackUrls)
++    Counter repeatCompleted{0}, repeatCanceledQueued{0}, repeatCanceledActive{0};
++};
++
+ struct UrlOptions {
+     std::vector<std::string> subdomains;
+     HttpOptions httpOptions;
+@@ -127,6 +145,7 @@ public:
+     void notifyStorage(int64_t bytes) const { if(onNotifyStorage) onNotifyStorage(bytes); }
+ 
+     std::atomic_uint_fast64_t bytesDownloaded = {0};
++    UrlStats urlStats;
+     std::atomic_bool isOffline{false};
+     std::function<void(int64_t)> onNotifyStorage;
+     std::string defaultUserAgent = "Tangram";
+diff --git a/core/src/data/networkDataSource.cpp b/core/src/data/networkDataSource.cpp
+index fafeddab4..5cfae143d 100644
+--- a/core/src/data/networkDataSource.cpp
++++ b/core/src/data/networkDataSource.cpp
+@@ -6,6 +6,7 @@
+ #include "util/util.h"
+ #include "scene/scene.h"
+ #include "js/JavaScript.h"
++#include <cstdlib>  // getenv (TEMP experiment)
+ 
+ namespace Tangram {
+ 
+@@ -151,7 +152,8 @@ bool NetworkDataSource::loadTileData(std::shared_ptr<DataTask> task, DataTaskCb
+     // newest tiles first: tiles requested earlier are more likely to be no longer needed (e.g. panning); tiles
+     //  not loaded by TileManager (e.g. offline map download) last
+     HttpOptions httpOptions = m_options.httpOptions;
+-    httpOptions.priority = int64_t(task->loadBatch);
++    static const bool NETEXP_FIFO = getenv("NETEXP_FIFO");  // TEMP experiment (baseline)
++    httpOptions.priority = NETEXP_FIFO ? 0 : int64_t(task->loadBatch);
+     auto& dlTask = (*task);
+     dlTask.urlRequestHandle = m_context.getPlatform().startUrlRequest(url, httpOptions, std::move(onRequestFinish));
+     return true;
+diff --git a/core/src/data/tileSource.cpp b/core/src/data/tileSource.cpp
+index 011806f13..471d0f497 100644
+--- a/core/src/data/tileSource.cpp
++++ b/core/src/data/tileSource.cpp
+@@ -64,6 +64,16 @@ std::shared_ptr<TileTask> TileSource::createTask(TileID _tileId) {
+     return std::make_shared<TileTask>(std::move(data));
+ }
+ 
++TileSource::DropStats TileSource::dropStats;
++
++void TileSource::droppedTaskLoaded(const DataTask& _task) {
++    size_t bytes = _task.rawTileData ? _task.rawTileData->size() : 0;
++    ++dropStats.loaded;
++    dropStats.loadedBytes += bytes;
++    std::lock_guard<std::mutex> lock(m_droppedMutex);
++    m_droppedLoaded[_task.tileId()] = bytes;
++}
++
+ std::shared_ptr<DataTask> TileSource::getDataTask(TileID _tileId) {
+     // DataTasks left loading when released (cancelLoadingTile() w/ _unlessReceiving) leave expired entries
+     if (m_dataTasks.size() > 2*m_dataTasksSwept + 64) {
+@@ -75,7 +85,20 @@ std::shared_ptr<DataTask> TileSource::getDataTask(TileID _tileId) {
+     }
+     auto& entry = m_dataTasks[_tileId];
+     auto task = entry.lock();
+-    if (!task || task->isCanceled()) {
++    bool reuse = task && !task->isCanceled();
++    if (reuse && task->isDropped()) { ++dropStats.reusedTask; }
++    {
++        std::lock_guard<std::mutex> lock(m_droppedMutex);
++        auto it = m_droppedLoaded.find(_tileId);
++        if (it != m_droppedLoaded.end()) {
++            if (!reuse) {
++                ++dropStats.reusedLater;
++                dropStats.reusedLaterBytes += it->second;
++            }
++            m_droppedLoaded.erase(it);
++        }
++    }
++    if (!reuse) {
+         task = std::make_shared<DataTask>(_tileId, this);
+         entry = task;
+     }
+diff --git a/core/src/platform.cpp b/core/src/platform.cpp
+index 7ffb86f5d..8db240f47 100644
+--- a/core/src/platform.cpp
++++ b/core/src/platform.cpp
+@@ -110,6 +110,7 @@ UrlRequestHandle Platform::startUrlRequest(Url _url, const HttpOptions& _options
+     }
+ 
+     UrlRequestHandle handle = ++m_urlRequestCount;
++    ++urlStats.requests;
+ 
+     // Need to do this in advance in case startUrlRequest calls back synchronously.
+     {
+@@ -161,11 +162,15 @@ bool Platform::cancelUrlRequest(const UrlRequestHandle _request, bool _unlessRec
+             callback = std::move(it->second.callback);
+             m_urlCallbacks.erase(it);
+         } else if (!cancelable) {
++            ++urlStats.detached;
+             return false;  // not cancelable or startUrlRequest() still running on another thread: treat as sent
+         }
+     }
+ 
+-    if (cancelable && !cancelUrlRequestImpl(id, _unlessReceiving)) { return false; }
++    if (cancelable && !cancelUrlRequestImpl(id, _unlessReceiving)) {
++        ++urlStats.detached;
++        return false;
++    }
+ 
+     if (_unlessReceiving) {
+         // impl may have already run callback (via onUrlResponse())
+diff --git a/core/src/tile/tileManager.cpp b/core/src/tile/tileManager.cpp
+index 70403bc3e..652412c85 100644
+--- a/core/src/tile/tileManager.cpp
++++ b/core/src/tile/tileManager.cpp
+@@ -574,6 +574,14 @@ void TileManager::setCacheSize(size_t _cacheSize) {
+     }
+ }
+ 
++const std::set<TileID>& TileManager::getWantedTiles(int32_t _sourceId) const {
++    static const std::set<TileID> empty;
++    for (auto& ts : m_tileSets) {
++        if (ts.source->id() == _sourceId) { return ts.visibleTiles; }
++    }
++    return empty;
++}
++
+ bool TileManager::tasksInFlight() const {
+     // a task is in flight once loadTiles() has dispatched it, until it is ready or canceled
+     for (auto& ts : m_tileSets) {
+diff --git a/core/src/tile/tileManager.h b/core/src/tile/tileManager.h
+index b141165f6..f4a1af1d4 100644
+--- a/core/src/tile/tileManager.h
++++ b/core/src/tile/tileManager.h
+@@ -51,6 +51,9 @@ public:
+     const auto& getVisibleTiles() const { return m_tiles; }
+ 
+     int numLoadingTiles() const { return m_tilesInProgress; }
++
++    /* Tiles needed for current view from source (excludes proxies and cover tiles); empty if no such source */
++    const std::set<TileID>& getWantedTiles(int32_t _sourceId) const;
+     int numTotalTiles() const;
+ 
+     /* True if any dispatched tile or raster task is still being fetched or built off the main thread.
+diff --git a/core/src/tile/tileTask.cpp b/core/src/tile/tileTask.cpp
+index f36a8ee9a..2f6342a2c 100644
+--- a/core/src/tile/tileTask.cpp
++++ b/core/src/tile/tileTask.cpp
+@@ -3,6 +3,7 @@
+ #include "data/rasterSource.h"
+ #include "tile/tile.h"
+ #include "tile/tileBuilder.h"
++#include <cstdlib>  // getenv (TEMP experiment)
+ 
+ namespace Tangram {
+ 
+@@ -18,7 +19,9 @@ void DataTask::startedLoading() {
+ void DataTask::finishedLoading() {
+     // failed data is canceled, so it is requested again by the next TileTask needing it
+     State expected = State::loading;
+-    m_state.compare_exchange_strong(expected, hasData() ? State::done : State::canceled);
++    bool loaded = hasData();
++    if (loaded && isDropped()) { m_source->droppedTaskLoaded(*this); }
++    m_state.compare_exchange_strong(expected, loaded ? State::done : State::canceled);
+ }
+ 
+ TileTask::TileTask(std::vector<std::shared_ptr<DataTask>>&& _data) :
+@@ -65,7 +68,9 @@ void TileTask::release() {
+         if (!data->isDone()) {
+             // data already being received (e.g. network response) is left to load, so it is cached, and the
+             //  DataTask is reused (TileSource::getDataTask()) if the tile is needed again before then
+-            if (!data->source()->cancelLoadingTile(*data, true)) { continue; }
++            static const bool NETEXP_NODETACH = getenv("NETEXP_NODETACH");  // TEMP experiment (baseline)
++            if (NETEXP_NODETACH) { data->source()->cancelLoadingTile(*data); }
++            else if (!data->source()->cancelLoadingTile(*data, true)) { continue; }
+             data->cancel();
+         }
+         data->source()->releaseDataTask(*data);
+diff --git a/platforms/common/urlClient.cpp b/platforms/common/urlClient.cpp
+index bc2481828..35f149183 100644
+--- a/platforms/common/urlClient.cpp
++++ b/platforms/common/urlClient.cpp
+@@ -2,6 +2,7 @@
+ #include "log.h"
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ #include <cstring>
+ #include <curl/curl.h>
+ #ifndef _MSC_VER
+@@ -22,6 +23,11 @@ struct CurlGlobals {
+     }
+ } s_curl;
+ 
++static double epochSecs() {
++    using namespace std::chrono;
++    return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count()/1e6;
++}
++
+ struct UrlClient::Task {
+     // Reduce Task content capacity when it's more than 128kb and last
+     // content size was less then half limit_capacity.
+@@ -34,7 +40,13 @@ struct UrlClient::Task {
+     char curlErrorString[CURL_ERROR_SIZE] = {0};
+     bool active = false;
+     bool canceled = false;
++    bool detached = false;  // cancelRequest() w/ unlessReceiving left request running
++    size_t detachedAt = 0;  // bytes received when detached
+     std::atomic<size_t> received{0};  // content.size(), for reading on other threads
++    std::chrono::steady_clock::time_point canceledAt;
++    // for Options::timingLog: epoch secs when started, detached, canceled; active and detached tasks at start
++    double startedAt = 0, detachedTime = 0, canceledTime = 0;
++    int activeAtStart = 0, detachedAtStart = 0;
+ 
+     static size_t curlWriteCallback(char* ptr, size_t size, size_t n, void* user) {
+         // Writes data received by libCURL.
+@@ -99,6 +111,8 @@ struct UrlClient::Task {
+ 
+     void setup() {
+         canceled = false;
++        detached = false;
++        startedAt = detachedTime = canceledTime = 0;
+         received = 0;
+         active = true;
+     }
+@@ -129,6 +143,9 @@ struct UrlClient::Task {
+ 
+ 
+ UrlClient::UrlClient(Options options) : m_options(options) {
++    if (const char* maxActive = getenv("NETEXP_MAXACTIVE")) {  // TEMP experiment (mobile request limits)
++        m_options.maxActiveTasks = std::max(1, atoi(maxActive));
++    }
+ 
+     // Start the curl thread
+     m_curlHandle = curl_multi_init();
+@@ -178,12 +195,21 @@ UrlClient::RequestId UrlClient::addRequest(const std::string& _url, const HttpOp
+ 
+     auto id = ++m_requestCount;
+     Request request = {_url, _options, _onComplete, id};
++    if (m_options.timingLog) { request.addedAt = epochSecs(); }
+ 
+     // Add the request to our list.
+     {
+         // Lock the mutex to prevent concurrent modification of the
+         // list by the curl thread.
+         std::lock_guard<std::mutex> lock(m_requestMutex);
++        if (m_options.trackUrls && m_options.stats) {
++            auto it = m_urlOutcomes.find(_url);
++            if (it != m_urlOutcomes.end()) {
++                auto& st = *m_options.stats;
++                ++(it->second == UrlOutcome::completed ? st.repeatCompleted
++                   : it->second == UrlOutcome::canceledQueued ? st.repeatCanceledQueued : st.repeatCanceledActive);
++            }
++        }
+         m_requests.push_back(request);
+     }
+     curlWakeUp();
+@@ -198,6 +224,9 @@ bool UrlClient::cancelRequest(RequestId _id, bool unlessReceiving) {
+         // First check the pending request list.
+         auto qit = std::find_if(m_requests.begin(), m_requests.end(), [&](auto& r) { return r.id == _id; });
+         if (qit != m_requests.end()) {
++            if (m_options.stats) { ++m_options.stats->canceledQueued; }
++            setUrlOutcome(qit->url, UrlOutcome::canceledQueued);
++            logTiming(*qit, nullptr, "canceled_queued");
+             callback = std::move(qit->callback);
+             m_requests.erase(qit);
+         } else {
+@@ -205,7 +234,19 @@ bool UrlClient::cancelRequest(RequestId _id, bool unlessReceiving) {
+             auto it = std::find_if(m_tasks.begin(), m_tasks.end(),
+                                    [&](auto& t) { return t.active && t.request.id == _id; });
+             if (it == m_tasks.end()) { return false; }  // finished
+-            if (unlessReceiving && it->received > 0) { return false; }
++            if (unlessReceiving && it->received > 0) {
++                if (m_options.stats && !it->detached) {
++                    it->detachedAt = it->received;
++                    m_options.stats->detachedBytesBefore += it->detachedAt;
++                }
++                if (!it->detached && m_options.timingLog) { it->detachedTime = epochSecs(); }
++                it->detached = true;
++                return false;
++            }
++            if (!it->canceled) {
++                it->canceledAt = std::chrono::steady_clock::now();
++                if (m_options.timingLog) { it->canceledTime = epochSecs(); }
++            }
+             it->canceled = true;
+         }
+     }
+@@ -232,6 +273,18 @@ void UrlClient::abortCanceledTasks() {
+             auto& task = *it;
+             if (!task.active || !task.canceled) { ++it; continue; }
+             curl_multi_remove_handle(m_curlHandle, task.handle);
++            if (m_options.stats) {
++                auto& st = *m_options.stats;
++                long nconn = 0;
++                curl_easy_getinfo(task.handle, CURLINFO_NUM_CONNECTS, &nconn);
++                st.connections += nconn;
++                ++st.canceledActive;
++                st.canceledActiveBytes += task.content.size();
++                st.canceledActiveMs += std::chrono::duration_cast<std::chrono::milliseconds>(
++                    std::chrono::steady_clock::now() - task.canceledAt).count();
++            }
++            setUrlOutcome(task.request.url, UrlOutcome::canceledActive);
++            logTiming(task.request, &task, "aborted");
+             callbacks.push_back(std::move(task.request.callback));
+             task.clear();
+             m_activeTasks--;
+@@ -269,6 +322,42 @@ void UrlClient::cancelAllRequests()
+     m_requests.clear();
+ }
+ 
++void UrlClient::logTiming(const Request& request, Task* task, const char* outcome) {
++    FILE* f = m_options.timingLog;
++    if (!f) { return; }
++    static bool header = false;
++    if (!header) {
++        // times: epoch secs; *_ms: curl phase times from start (namelookup, connect, appconnect (TLS), first byte,
++        //  total); active, detached: requests active and detached (incl. this) when started; new_conn: connections
++        //  opened for this request; t_drop: detached or canceled (0 if neither)
++        fputs("t_add t_start t_end t_drop dns_ms conn_ms tls_ms ttfb_ms total_ms bytes new_conn active detached"
++              " prio outcome url\n", f);
++        header = true;
++    }
++    double now = epochSecs();
++    curl_off_t dns = 0, conn = 0, tls = 0, ttfb = 0, total = 0;
++    long nconn = 0;
++    size_t bytes = 0;
++    if (task) {
++        curl_easy_getinfo(task->handle, CURLINFO_NAMELOOKUP_TIME_T, &dns);
++        curl_easy_getinfo(task->handle, CURLINFO_CONNECT_TIME_T, &conn);
++        curl_easy_getinfo(task->handle, CURLINFO_APPCONNECT_TIME_T, &tls);
++        curl_easy_getinfo(task->handle, CURLINFO_STARTTRANSFER_TIME_T, &ttfb);
++        curl_easy_getinfo(task->handle, CURLINFO_TOTAL_TIME_T, &total);
++        curl_easy_getinfo(task->handle, CURLINFO_NUM_CONNECTS, &nconn);
++        bytes = task->content.size();
++    }
++    double tdrop = task ? (task->detachedTime > 0 ? task->detachedTime : task->canceledTime) : now;
++    fprintf(f, "%.3f %.3f %.3f %.3f %.1f %.1f %.1f %.1f %.1f %zu %ld %d %d %lld %s %s\n", request.addedAt,
++            task ? task->startedAt : 0.0, now, tdrop, dns/1000.0, conn/1000.0, tls/1000.0, ttfb/1000.0, total/1000.0,
++            bytes, nconn, task ? task->activeAtStart : 0, task ? task->detachedAtStart : 0,
++            (long long)request.options.priority, outcome, request.url.c_str());
++}
++
++void UrlClient::setUrlOutcome(const std::string& url, UrlOutcome outcome) {
++    if (m_options.trackUrls) { m_urlOutcomes[url] = outcome; }
++}
++
+ void UrlClient::startPendingRequests() {
+     std::unique_lock<std::mutex> lock(m_requestMutex);
+ 
+@@ -294,6 +383,12 @@ void UrlClient::startPendingRequests() {
+             return a.options.priority < b.options.priority; });
+         task.request = std::move(*next);
+         m_requests.erase(next);
++        if (m_options.timingLog) {
++            task.startedAt = epochSecs();
++            task.activeAtStart = int(m_activeTasks);  // incl. this one
++            task.detachedAtStart = 0;
++            for (auto& t : m_tasks) { if (t.active && t.detached) { ++task.detachedAtStart; } }
++        }
+ 
+         // Configure the easy handle.
+         const char* url = task.request.url.c_str();
+@@ -342,7 +437,8 @@ void UrlClient::curlLoop() {
+             continue;
+         }
+ 
+-        abortCanceledTasks();
++        static const bool NETEXP_NOABORT = getenv("NETEXP_NOABORT");  // TEMP experiment (baseline)
++        if (!NETEXP_NOABORT) { abortCanceledTasks(); }
+ 
+         // Create tasks from request queue
+         startPendingRequests();
+@@ -390,6 +486,32 @@ void UrlClient::curlLoop() {
+                 response.content = task.content;
+ 
+                 const char* url = task.request.url.c_str();
++                if (m_options.stats) {
++                    auto& st = *m_options.stats;
++                    curl_off_t nbytes = 0;
++                    curl_easy_getinfo(handle, CURLINFO_SIZE_DOWNLOAD_T, &nbytes);
++                    long nconn = 0;
++                    curl_easy_getinfo(handle, CURLINFO_NUM_CONNECTS, &nconn);
++                    st.connections += nconn;
++                    if (task.detached) { st.detachedBytesAfter += task.content.size() - task.detachedAt; }
++                    if (resultCode == CURLE_OK && !task.canceled) {
++                        ++st.completed;
++                        st.completedBytes += nbytes;
++                    } else if (task.canceled) {
++                        ++st.canceledActive;
++                        st.canceledActiveBytes += nbytes;
++                        st.canceledActiveMs += std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now() - task.canceledAt).count();
++                    } else {
++                        ++st.failed;
++                    }
++                }
++                if (resultCode == CURLE_OK && !task.canceled) {
++                    setUrlOutcome(task.request.url, UrlOutcome::completed);
++                } else if (task.canceled) {
++                    setUrlOutcome(task.request.url, UrlOutcome::canceledActive);
++                }
++
+                 if (resultCode == CURLE_OK) {
+                     LOGD("Succeeded for url (%.0f ms): %s", [=](){
+                           double t = 0; curl_easy_getinfo(handle, CURLINFO_TOTAL_TIME, &t); return t*1000;
+@@ -407,6 +529,9 @@ void UrlClient::curlLoop() {
+                     if (response.error.empty()) { response.error = curl_easy_strerror(resultCode); }
+                 }
+ 
++                logTiming(task.request, &task, resultCode == CURLE_OK && !task.canceled
++                          ? (task.detached ? "detached_ok" : "ok") : task.canceled ? "aborted" : "failed");
++
+                 // Unset task state, clear content
+                 task.clear();
+             }
+diff --git a/platforms/common/urlClient.h b/platforms/common/urlClient.h
+index 47bdd47ff..44fcd9b3c 100644
+--- a/platforms/common/urlClient.h
++++ b/platforms/common/urlClient.h
+@@ -4,11 +4,14 @@
+ #include "util/asyncWorker.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <list>
+ #include <mutex>
+ #include <deque>
++#include <cstdio>
+ #include <string>
+ #include <thread>
++#include <unordered_map>
+ 
+ namespace Tangram {
+ 
+@@ -22,6 +25,9 @@ public:
+         uint32_t requestTimeoutMs = 30000;
+         uint32_t maxHttpVersion = 1;
+         const char* userAgentString = "tangram";
++        UrlStats* stats = nullptr;  // counters to update, if set
++        bool trackUrls = false;  // remember outcome per URL to count repeated requests (stats->repeat*)
++        FILE* timingLog = nullptr;  // if set, one line per request (header: first line written; see logTiming())
+     };
+ 
+     UrlClient(Options options);
+@@ -42,6 +48,7 @@ private:
+         HttpOptions options;
+         UrlCallback callback;
+         RequestId id;
++        double addedAt = 0;  // epoch secs (for Options::timingLog)
+     };
+ 
+     struct Task;
+@@ -51,6 +58,8 @@ private:
+ 
+     void startPendingRequests();
+     void abortCanceledTasks();
++    // Options::timingLog (call w/ m_requestMutex locked)
++    void logTiming(const Request& request, Task* task, const char* outcome);
+ 
+     Options m_options;
+ 
+@@ -68,6 +77,11 @@ private:
+ 
+     std::deque<Request> m_requests;
+ 
++    // for Options::trackUrls: last outcome per URL (guarded by m_requestMutex)
++    enum class UrlOutcome : uint8_t { completed, canceledQueued, canceledActive };
++    std::unordered_map<std::string, UrlOutcome> m_urlOutcomes;
++    void setUrlOutcome(const std::string& url, UrlOutcome outcome);
++
+     // Synchronize m_tasks and m_requests
+     std::mutex m_requestMutex;
+ 
+diff --git a/platforms/linux/src/linuxPlatform.cpp b/platforms/linux/src/linuxPlatform.cpp
+index e79d541a6..b80ef1a17 100644
+--- a/platforms/linux/src/linuxPlatform.cpp
++++ b/platforms/linux/src/linuxPlatform.cpp
+@@ -22,8 +22,9 @@ void logStr(const std::string& msg) { fputs(msg.c_str(), stderr); }
+ LinuxPlatform::LinuxPlatform()
+     : LinuxPlatform(UrlClient::Options{}) {}
+ 
+-LinuxPlatform::LinuxPlatform(UrlClient::Options urlClientOptions) :
+-    m_urlClient(std::make_unique<UrlClient>(urlClientOptions)) {
++LinuxPlatform::LinuxPlatform(UrlClient::Options urlClientOptions) {
++    if (!urlClientOptions.stats) { urlClientOptions.stats = &urlStats; }
++    m_urlClient = std::make_unique<UrlClient>(urlClientOptions);
+     m_fcConfig = FcInitLoadConfigAndFonts();
+ }
+ 
+diff --git a/platforms/windows/src/windowsPlatform.cpp b/platforms/windows/src/windowsPlatform.cpp
+index cd108359e..d38d1b79f 100644
+--- a/platforms/windows/src/windowsPlatform.cpp
++++ b/platforms/windows/src/windowsPlatform.cpp
+@@ -27,8 +27,9 @@ void logStr(const std::string& msg) {
+ WindowsPlatform::WindowsPlatform()
+     : WindowsPlatform(UrlClient::Options{}) {}
+ 
+-WindowsPlatform::WindowsPlatform(UrlClient::Options urlClientOptions) :
+-    m_urlClient(std::make_unique<UrlClient>(urlClientOptions)) {
++WindowsPlatform::WindowsPlatform(UrlClient::Options urlClientOptions) {
++    if (!urlClientOptions.stats) { urlClientOptions.stats = &urlStats; }
++    m_urlClient = std::make_unique<UrlClient>(urlClientOptions);
+ }
+ 
+ WindowsPlatform::~WindowsPlatform() {}

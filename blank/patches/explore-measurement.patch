@@ -1,0 +1,283 @@
+diff --git a/app/linux/linuxmain.cpp b/app/linux/linuxmain.cpp
+index 8ac515d..a3a66a4 100644
+--- a/app/linux/linuxmain.cpp
++++ b/app/linux/linuxmain.cpp
+@@ -1128,6 +1128,11 @@ int main(int argc, char* argv[])
+   // MapsApp setup
+   Tangram::UrlClient::Options urlOptions;
+   urlOptions.maxHttpVersion = MapsApp::cfg()["storage"]["http_version"].as<uint32_t>(urlOptions.maxHttpVersion);
++  urlOptions.trackUrls = !automationPath.empty();  // for automation `netstats` (repeated requests)
++  if(const char* timingPath = getenv("ASCEND_URL_TIMING")) {  // per-request timing log (testing/blank)
++    urlOptions.timingLog = fopen(timingPath, "w");
++    if(urlOptions.timingLog) { setvbuf(urlOptions.timingLog, NULL, _IOLBF, 0); }
++  }
+   MapsApp* app = new MapsApp(new Tangram::LinuxPlatform(urlOptions));
+   app->setDpi(dpi);
+   //app->map->setupGL();
+diff --git a/app/src/automation.cpp b/app/src/automation.cpp
+index 7677ee5..35d1661 100644
+--- a/app/src/automation.cpp
++++ b/app/src/automation.cpp
+@@ -56,9 +56,18 @@ struct MapAutomation
+   int lastCheckedFrame = 0;
+   std::shared_ptr<std::atomic<int>> workersIdle;  // set by marker tasks queued on async workers
+ 
+-  // blank area measurement (`blank` command): per tile source, integrated over time since `blank start`
+-  struct BlankStats { std::string name; double blankSecs = 0, peak = 0, lastBlankT = 0, frac = 0; };
++  // blank area measurement (`blank` command): per tile source, integrated over time since `blank start`; nonfinal:
++  //  not covered by a tile wanted for the current view (blank or proxy)
++  struct BlankStats { std::string name; double blankSecs = 0, peak = 0, lastBlankT = 0, frac = 0;
++      double nonfinalSecs = 0, lastNonfinalT = 0, nonfinal = 0; };
+   std::map<int32_t, BlankStats> blankStats;
++  // pauses (`blank mark`, e.g. at end of each gesture): times since mark until view stays clear (no blank area),
++  //  final (no blank or proxy area) - per source - and settled (map state complete, no tile tasks in flight);
++  //  -1 if not reached before next mark
++  struct PauseSrc { double clearT = -1, finalT = -1, blankSecs = 0, nonfinalSecs = 0, endBlank = 0, endNonfinal = 0; };
++  struct Pause { double t = 0, len = -1, settledT = -1; std::map<int32_t, PauseSrc> srcs; };
++  std::vector<Pause> pauses;
++  void markPause(double now);
+   bool blankActive = false;
+   double blankStartT = 0, blankPrevT = 0, lastLoadingT = 0;
+   int blankFrames = 0;
+@@ -89,28 +98,33 @@ std::string mapStateStr(Tangram::MapState s)
+ }
+ 
+ // blank area measurement: fraction of map view (grid of ground plane samples; sky excluded) not covered by any tile
+-//  of each active source drawn this frame (incl. proxies)
+-static std::map<int32_t, double> blankFractions()
++//  of each active source drawn this frame (incl. proxies), and not covered by a drawn tile wanted for the current
++//  view (TileManager::getWantedTiles(); i.e. blank or proxy only)
++struct Coverage { double blank = 0, nonfinal = 0; };
++static std::map<int32_t, Coverage> blankFractions()
+ {
+   auto& map = MapsApp::inst->map;
+-  std::map<int32_t, double> res;
++  std::map<int32_t, Coverage> res;
+   auto* scene = map->getScene();
+   if(!scene || !scene->tileManager()) return res;
++  auto* tm = scene->tileManager();
+   auto& view = map->getView();
+-  std::map<int32_t, std::set<Tangram::TileID>> drawn;
++  std::map<int32_t, std::set<Tangram::TileID>> drawn, final;
+   for(auto& src : scene->tileSources()) {
+-    if(src->isActiveForZoom(view.getZoom()) && src->isVisible()) drawn[src->id()];
++    if(src->isActiveForZoom(view.getZoom()) && src->isVisible()) { drawn[src->id()]; final[src->id()]; }
+   }
+-  for(auto& tile : scene->tileManager()->getVisibleTiles()) {
++  for(auto& tile : tm->getVisibleTiles()) {
+     auto it = drawn.find(tile->sourceID());
+     if(it == drawn.end()) continue;
+     auto id = tile->getID();
+     it->second.insert(Tangram::TileID(id.x, id.y, id.z));
++    if(tm->getWantedTiles(tile->sourceID()).count(Tangram::TileID(id.x, id.y, id.z, id.s)))
++      final[tile->sourceID()].insert(Tangram::TileID(id.x, id.y, id.z));
+   }
+   const int NX = 32, NY = 32;
+   float w = view.getWidth(), h = view.getHeight();
+   glm::dvec2 pos(view.getPosition());
+-  std::map<int32_t, int> nblank;
++  std::map<int32_t, int> nblank, nnonfinal;
+   int nsamples = 0;
+   for(int jj = 0; jj < NY; ++jj) {
+     for(int ii = 0; ii < NX; ++ii) {
+@@ -120,14 +134,23 @@ static std::map<int32_t, double> blankFractions()
+       ++nsamples;
+       Tangram::TileID tid = Tangram::MapProjection::projectedMetersTile(m, 24);
+       for(auto& kv : drawn) {
+-        bool covered = false;
+-        for(int z = 24; z >= 0 && !covered; --z)
+-          covered = kv.second.count(Tangram::TileID(tid.x >> (24 - z), tid.y >> (24 - z), z)) > 0;
++        bool covered = false, fin = false;
++        const auto& finset = final[kv.first];
++        for(int z = 24; z >= 0 && !fin; --z) {
++          Tangram::TileID zid(tid.x >> (24 - z), tid.y >> (24 - z), z);
++          if(!covered) covered = kv.second.count(zid) > 0;
++          fin = finset.count(zid) > 0;
++        }
+         if(!covered) ++nblank[kv.first];
++        if(!fin) ++nnonfinal[kv.first];
+       }
+     }
+   }
+-  for(auto& kv : drawn) { res[kv.first] = nsamples > 0 ? double(nblank[kv.first])/nsamples : 0; }
++  for(auto& kv : drawn) {
++    Coverage& c = res[kv.first];
++    c.blank = nsamples > 0 ? double(nblank[kv.first])/nsamples : 0;
++    c.nonfinal = nsamples > 0 ? double(nnonfinal[kv.first])/nsamples : 0;
++  }
+   return res;
+ }
+ 
+@@ -135,7 +158,16 @@ void MapAutomation::updateBlank()
+ {
+   double now = mSecSinceEpoch()/1000.0;
+   // blank fraction is piecewise constant between frames
+-  for(auto& kv : blankStats) { kv.second.blankSecs += kv.second.frac*(now - blankPrevT); }
++  Pause* pause = pauses.empty() ? NULL : &pauses.back();
++  for(auto& kv : blankStats) {
++    kv.second.blankSecs += kv.second.frac*(now - blankPrevT);
++    kv.second.nonfinalSecs += kv.second.nonfinal*(now - blankPrevT);
++    if(pause) {
++      PauseSrc& ps = pause->srcs[kv.first];
++      ps.blankSecs += kv.second.frac*(now - std::max(blankPrevT, pause->t));
++      ps.nonfinalSecs += kv.second.nonfinal*(now - std::max(blankPrevT, pause->t));
++    }
++  }
+   blankPrevT = now;
+   auto* scene = MapsApp::inst->map->getScene();
+   for(auto& kv : blankFractions()) {
+@@ -144,24 +176,75 @@ void MapAutomation::updateBlank()
+       auto src = scene->getTileSource(kv.first);
+       st.name = src ? src->name() : std::to_string(kv.first);
+     }
+-    st.frac = kv.second;
+-    st.peak = std::max(st.peak, kv.second);
+-    if(kv.second > 0) { st.lastBlankT = now - blankStartT; }
++    st.frac = kv.second.blank;
++    st.nonfinal = kv.second.nonfinal;
++    st.peak = std::max(st.peak, st.frac);
++    if(st.frac > 0) { st.lastBlankT = now - blankStartT; }
++    if(st.nonfinal > 0) { st.lastNonfinalT = now - blankStartT; }
++    if(pause) {
++      // time until view became clear / final and stayed so
++      PauseSrc& ps = pause->srcs[kv.first];
++      if(st.frac > 0) { ps.clearT = -1; }
++      else if(ps.clearT < 0) { ps.clearT = now - pause->t; }
++      if(st.nonfinal > 0) { ps.finalT = -1; }
++      else if(ps.finalT < 0) { ps.finalT = now - pause->t; }
++    }
+   }
+   if(scene && scene->tileManager()->numLoadingTiles() > 0) { lastLoadingT = now - blankStartT; }
++  if(pause) {
++    bool settled = MapsApp::inst->mapState.viewComplete() && scene && !scene->tileManager()->tasksInFlight();
++    if(!settled) { pause->settledT = -1; }
++    else if(pause->settledT < 0) { pause->settledT = now - pause->t; }
++  }
+   ++blankFrames;
+ }
+ 
++void MapAutomation::markPause(double now)
++{
++  if(!pauses.empty()) {
++    Pause& prev = pauses.back();
++    prev.len = now - prev.t;
++    for(auto& kv : blankStats) {
++      PauseSrc& ps = prev.srcs[kv.first];
++      ps.blankSecs += kv.second.frac*(now - std::max(blankPrevT, prev.t));
++      ps.nonfinalSecs += kv.second.nonfinal*(now - std::max(blankPrevT, prev.t));
++      ps.endBlank = kv.second.frac;
++      ps.endNonfinal = kv.second.nonfinal;
++    }
++  }
++  pauses.emplace_back();
++  Pause& p = pauses.back();
++  p.t = now;
++  for(auto& kv : blankStats) {
++    PauseSrc& ps = p.srcs[kv.first];
++    if(kv.second.frac == 0) { ps.clearT = 0; }
++    if(kv.second.nonfinal == 0) { ps.finalT = 0; }
++  }
++}
++
+ std::string MapAutomation::blankReport()
+ {
+   double now = mSecSinceEpoch()/1000.0;
+-  std::string out = fstring("elapsed %.3f frames %d last_visible_loading %.3f\n", now - blankStartT,
+-      blankFrames, lastLoadingT);
++  if(!pauses.empty()) { markPause(now); pauses.pop_back(); }  // close last pause
++  std::string out = fstring("elapsed %.3f frames %d last_visible_loading %.3f start_epoch %.3f\n",
++      now - blankStartT, blankFrames, lastLoadingT, blankStartT);
+   for(auto& kv : blankStats) {
+     const BlankStats& st = kv.second;
+     double secs = st.blankSecs + st.frac*(now - blankPrevT);
+-    out += fstring("source %s blank_secs %.3f peak %.3f last_blank %.3f current %.3f\n", st.name.c_str(),
+-        secs, st.peak, st.lastBlankT, st.frac);
++    double nfsecs = st.nonfinalSecs + st.nonfinal*(now - blankPrevT);
++    out += fstring("source %s blank_secs %.3f peak %.3f last_blank %.3f current %.3f nonfinal_secs %.3f"
++        " last_nonfinal %.3f\n", st.name.c_str(), secs, st.peak, st.lastBlankT, st.frac, nfsecs, st.lastNonfinalT);
++  }
++  for(size_t ii = 0; ii < pauses.size(); ++ii) {
++    const Pause& p = pauses[ii];
++    out += fstring("pause %d at %.3f len %.3f settled %.3f\n", int(ii), p.t - blankStartT, p.len, p.settledT);
++    for(auto& kv : p.srcs) {
++      auto it = blankStats.find(kv.first);
++      const PauseSrc& ps = kv.second;
++      out += fstring("pause %d src %s clear %.3f final %.3f blank_secs %.3f nonfinal_secs %.3f end_blank %.3f"
++          " end_nonfinal %.3f\n", int(ii), it != blankStats.end() ? it->second.name.c_str() : "?", ps.clearT,
++          ps.finalT, ps.blankSecs, ps.nonfinalSecs, ps.endBlank, ps.endNonfinal);
++    }
+   }
+   return out;
+ }
+@@ -324,12 +407,45 @@ void MapAutomation::addCommands()
+     return UiDriver::CMD_DONE;
+   });
+ 
+-  d->addCommand("blank", "blank start|stop|now - measure map area not covered by drawn tiles (per source):"
+-      " blank screen-seconds, peak fraction, time of last blank frame since start", [=](const Args& args,
++  d->addCommand("netstats", "netstats [reset] - URL request counters (since last reset): requests, canceled"
++      " before/after being sent, bytes received for aborted requests, repeated requests for the same URL; data"
++      " loaded for dropped tiles and reuse of it",
++      [=](const Args& args, std::string& status, std::string& out) {
++    auto& st = MapsApp::platform->urlStats;
++    auto& ds = Tangram::TileSource::dropStats;
++    const std::pair<const char*, const Tangram::UrlStats::Counter*> counters[] = {
++      {"requests", &st.requests}, {"detached", &st.detached},
++      {"detached_bytes_before", &st.detachedBytesBefore}, {"detached_bytes_after", &st.detachedBytesAfter},
++      {"completed", &st.completed},
++      {"completed_bytes", &st.completedBytes}, {"failed", &st.failed}, {"connections", &st.connections}, {"canceled_queued", &st.canceledQueued},
++      {"canceled_active", &st.canceledActive},
++      {"canceled_active_bytes", &st.canceledActiveBytes}, {"canceled_active_ms", &st.canceledActiveMs},
++      {"repeat_completed", &st.repeatCompleted}, {"repeat_canceled_queued", &st.repeatCanceledQueued},
++      {"repeat_canceled_active", &st.repeatCanceledActive},
++      // tile data loaded after its tile was dropped (left loading by TileTask::release()) and whether it was
++      //  needed again: DataTask reused (while loading or just done), or later (cached data)
++      {"drop_loaded", &ds.loaded}, {"drop_loaded_bytes", &ds.loadedBytes}, {"drop_reused_task", &ds.reusedTask},
++      {"drop_reused_later", &ds.reusedLater}, {"drop_reused_later_bytes", &ds.reusedLaterBytes}};
++    static std::vector<uint64_t> base(sizeof(counters)/sizeof(counters[0]), 0);
++    bool reset = args.size() > 1 && args[1] == "reset";
++    if(args.size() > 2 || (args.size() == 2 && !reset)) { status = "error: wrong arguments"; return UiDriver::CMD_DONE; }
++    for(size_t ii = 0; ii < base.size(); ++ii) {
++      uint64_t val = counters[ii].second->load();
++      if(reset) { base[ii] = val; }
++      else { out += fstring("%s %llu\n", counters[ii].first, (unsigned long long)(val - base[ii])); }
++    }
++    return UiDriver::CMD_DONE;
++  });
++
++  d->addCommand("blank", "blank start|mark|stop|now - measure map area not covered by drawn tiles (per source):"
++      " blank screen-seconds, peak fraction, time of last blank frame since start; also not covered by tiles wanted"
++      " for current view (nonfinal: blank or proxy); mark: start of pause (e.g. end of gesture), stop reports per"
++      " pause secs until view is clear, final and settled", [=](const Args& args,
+       std::string& status, std::string& out) {
+     if(args.size() != 2) { status = "error: wrong arguments"; return UiDriver::CMD_DONE; }
+     if(args[1] == "start") {
+       blankStats.clear();
++      pauses.clear();
+       blankFrames = 0;
+       lastLoadingT = 0;
+       blankStartT = blankPrevT = mSecSinceEpoch()/1000.0;
+@@ -337,6 +453,13 @@ void MapAutomation::addCommands()
+       updateBlank();  // initial state
+       MapsApp::platform->requestRender();
+     }
++    else if(args[1] == "mark") {
++      if(!blankActive) { status = "error: blank not started"; return UiDriver::CMD_DONE; }
++      double now = mSecSinceEpoch()/1000.0;
++      updateBlank();  // state at mark
++      markPause(now);
++      MapsApp::platform->requestRender();
++    }
+     else if(args[1] == "stop") {
+       out = blankReport();
+       blankActive = false;
+@@ -344,7 +467,8 @@ void MapAutomation::addCommands()
+     else if(args[1] == "now") {
+       for(auto& kv : blankFractions()) {
+         auto src = MapsApp::inst->map->getScene()->getTileSource(kv.first);
+-        out += fstring("source %s blank %.3f\n", src ? src->name().c_str() : "?", kv.second);
++        out += fstring("source %s blank %.3f nonfinal %.3f\n", src ? src->name().c_str() : "?", kv.second.blank,
++            kv.second.nonfinal);
+       }
+     }
+     else { status = "error: wrong arguments"; }
