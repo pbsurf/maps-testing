@@ -8,6 +8,7 @@ Tests and benchmarks for Ascend Maps (repo `pbsurf/maps-testing`, a submodule of
 | `bench/` | headless benchmark replay of the app's scene over a fixed tile fixture: callgrind (with counters) and memory per phase (see `bench/README.md`) | `make -f testing/bench.mk`, then `testing/bench/bench.py` |
 | `shots/` | before/after screenshots of the real app (under Xvfb, `--automation`) for a list of views, w/ a baseline build from a git worktree; diff images and report (see `shots/README.md`) | `testing/shots/shots.py` |
 | `tracks/` | track statistics (`TrackStats` in `app/src/gpxfile.cpp`): full calculation vs. the original `updateStats()` loop, and incremental (as when recording) vs. full, on synthetic tracks and any GPX files given | `make -f testing/tracks.mk [GPX="..."]` |
+| `gaml/` | gaml YAML/JSON parser and writer (`tangram-es/core/deps/gaml`): parsing w/ node types and quoting, errors, JSON mode, Node API, writer output and round trips; built w/ ASan + UBSan, and every input is reparsed from an unterminated buffer to catch reads past `len`; leaks fail the run. Also a round trip property fuzz (`gamlfuzz.cpp`, `fuzzgen.py`), and scripts comparing parsing of real YAML files (`realcheck.sh`) and counting changed characters (`charcheck.sh`) vs. a git revision | `make -f testing/gaml.mk [fuzz]` |
 | `plugins/` | tests for the JS plugins in `assets/plugins`, run with duktape; optional live API data via `fetch-data.sh` (not committed) | `make -C testing/plugins` |
 
 ## What lives where
