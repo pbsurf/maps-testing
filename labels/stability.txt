@@ -1,0 +1,16 @@
+# label temporal stability sequences (stability.py); 800x900 window
+# dense Paris: street names vs shields vs POIs, zooming in across z15 and z16 tile switches
+zoom paris-in 2.3470 48.8600 14.5 16.5 0.1
+# same, zooming out (history term in LabelManager sort)
+zoom paris-out 2.3470 48.8600 16.5 14.5 0.1
+# city scale: place names, motorway shields (périphérique)
+zoom paris-city-in 2.3500 48.8600 11.5 13.5 0.1
+# pan at fractional zoom across Paris (tile boundaries, repeat groups)
+pan paris-pan 2.3200 48.8600 2.3800 48.8600 15.5 30
+# mountains: curved labels, contours (Andorra)
+zoom andorra-in 1.5300 42.5100 12.5 14.5 0.1
+# tilted pans (exact float depth in LabelManager sort; labels toward horizon)
+pan paris-pan-tilt45 2.3200 48.8600 2.3800 48.8600 15.5 30 0 45
+pan paris-pan-tilt60 2.3200 48.8500 2.3800 48.8500 15.5 30 0 60
+# panning toward the horizon (forward motion, as when following a route)
+pan paris-pan-fwd-tilt60 2.3470 48.8450 2.3470 48.8650 15.5 30 0 60
