@@ -57,7 +57,7 @@ class App:
     """ascend running under Xvfb (or on an existing X display) w/ --automation <fifo>, in test mode w/ a test
     folder that keeps only its tile cache between runs"""
 
-    def __init__(self, exe, test_dir, size, terrain3d, logfile, display=None, window=None, preload=None):
+    def __init__(self, exe, test_dir, size, terrain3d, logfile, display=None, window=None, draw=False):
         self.exe = exe
         self.tmp = tempfile.mkdtemp(prefix="ascend-shots-")
         self.fifo = os.path.join(self.tmp, "cmd")
@@ -84,10 +84,7 @@ class App:
             env = dict(os.environ, DISPLAY=display)
         else:
             cmd = ["xvfb-run", "-n", str(free_display()), "-s", f"-screen 0 {size}x24"] + cmd
-        if preload:  # e.g. testing/labels/nodraw.so
-            env = dict(env or os.environ, LD_PRELOAD=preload)
-        log("+ " + (f"DISPLAY={display} " if display else "") + (f"LD_PRELOAD={preload} " if preload else "")
-            + " ".join(cmd))
+        log("+ " + (f"DISPLAY={display} " if display else "") + " ".join(cmd))
         self.logf = open(logfile, "w")
         # core dumps go to systemd-coredump (`coredumpctl list`); raise the soft limit in case this shell's is 0
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.logf, stderr=subprocess.STDOUT,
@@ -98,6 +95,12 @@ class App:
                 die(f"{exe} did not start automation (see {logfile}); built w/ AUTOMATION=0?")
             time.sleep(0.1)
         self.out = open(self.out_path)
+        # w/o drawing, frames still update map and UI (tiles, labels, 3D terrain depth pass), and screenshots get
+        #  a drawn frame; much faster under Xvfb (llvmpipe), and doesn't take CPU from tile building
+        if not draw:
+            status, out = self.send("draw off")
+            if status != "ok":
+                log(f"{exe}: `draw off` not supported, drawing every frame ({status})")
 
     def send(self, line, timeout=120):
         """send command, return (status, output)"""
@@ -194,7 +197,7 @@ def check_scene_errors(exe, logpath, pos, errors, scenefail):
 def capture(exe, steps, outdir, test_dir, args, errors, netfail, scenefail):
     os.makedirs(outdir, exist_ok=True)
     logpath = os.path.join(outdir, "app.log")
-    app = App(exe, test_dir, args.size, args.terrain3d, logpath, args.display, args.window)
+    app = App(exe, test_dir, args.size, args.terrain3d, logpath, args.display, args.window, args.draw)
     scenepos = 0
     try:
         for cmd, name in steps:
@@ -470,6 +473,8 @@ def main():
                    help=f"use executable from `shots.py base` worktree (default {DEFAULT_WORKTREE}) as a")
     r.add_argument("--size", default="1600x1000", help="Xvfb screen size; window is half width x 0.9 height")
     r.add_argument("--terrain3d", action="store_true", help="enable 3D terrain (default off, w/o prompt)")
+    r.add_argument("--draw", action="store_true", help="draw every frame (default: only frames for screenshots;"
+                   " app's `draw off`)")
     r.add_argument("--display", help="run on this X display (e.g. :0, GPU GL) instead of Xvfb (llvmpipe)")
     r.add_argument("--window", help="window size WxH in px (default half screen width x 0.9 height); w/ --display :0"
                    " (3840x2400, pixel scale 2.03), 1707x1920 gives the same map as Xvfb's default (800x900, 0.95)")

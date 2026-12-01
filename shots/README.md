@@ -37,6 +37,10 @@ updates replace editing scene files; they apply to the views after them, and are
   1920x2160 at 2.03; Xvfb default: 800x900 at 0.95), so results differ from Xvfb runs: tiles are built for the
   pixel scale, and text is relatively larger at 2.03 (fewer label candidates). `--window WxH` sets the window
   size (`--ui.position`), e.g. 1707x1920 for the same map area as Xvfb.
+- Only frames for screenshots are drawn (app's `draw off`; frames before a screenshot still update tiles, labels and
+  the 3D terrain depth pass): about 2x faster under Xvfb (regression.txt 14 vs 24 s, regression-3d.txt 5.6 vs
+  11.5 s w/ warm cache), same images within A/A noise. `--draw` draws every frame; an executable w/o the `draw`
+  command (older baseline) draws every frame.
 - 3D terrain is off (`--terrain_3d.enabled false`, which also skips the prompt on the first tilted view);
   `--terrain3d` turns it on.
 - Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images

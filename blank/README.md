@@ -36,6 +36,11 @@ gestures based on recorded manual input: mouse wheel zoom ~7 levels/s (41 steps 
 0.23 s / 480 px flings, 1-1.5 s pauses; three segments (Lyon z14, Grenoble z10, Marseille z15), each starting
 from a fully loaded view.
 
+Frames are not drawn (app's `draw off`; `DRAW=1` to draw): the blank metric checks tile coverage, not pixels, and
+the 3D terrain depth pass still runs. Under Xvfb ~35-45 fps instead of ~3 (llvmpipe); results in
+`../../../HANDOFF-tiles.md` before 2026-12-01 were measured w/ drawing, i.e. at a few fps w/ rendering taking CPU
+from tile building.
+
 Environment:
 - `WARM=<cache dir>`: copy this tile cache (folder w/ `*.mbtiles`) into a fresh test folder per run (disk
   cache warm, memory cold)

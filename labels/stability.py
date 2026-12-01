@@ -28,17 +28,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import shots  # noqa: E402  (App: ascend under Xvfb w/ --automation)
 
 DEFAULT_EXE = shots.DEFAULT_EXE
-NODRAW_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nodraw.c")
-NODRAW_SO = os.path.join("build", "nodraw.so")
-
-
-def nodraw_shim():
-    """build (if needed) and return path of the LD_PRELOAD shim that makes GL draw calls no-ops"""
-    if not os.path.exists(NODRAW_SO) or os.path.getmtime(NODRAW_SO) < os.path.getmtime(NODRAW_SRC):
-        os.makedirs(os.path.dirname(NODRAW_SO), exist_ok=True)
-        if os.system(f"gcc -O2 -shared -fPIC -o {NODRAW_SO} {NODRAW_SRC}") != 0:
-            die("building nodraw.so failed")
-    return os.path.abspath(NODRAW_SO)
 
 
 def die(msg):
@@ -96,9 +85,8 @@ def capture(exe, items, outdir, test_dir, args, errors):
     """run sequences w/ one app instance, dumps to outdir/NAME/NNN.json"""
     os.makedirs(outdir, exist_ok=True)
     logpath = os.path.join(outdir, "app.log")
-    # no drawing (GL draw calls are no-ops) unless --draw or 3D terrain (labels use the terrain depth pass)
-    preload = None if (args.draw or args.terrain3d) else nodraw_shim()
-    app = shots.App(exe, test_dir, args.size, args.terrain3d, logpath, args.display, args.window, preload)
+    # no drawing unless --draw (app's `draw off`: frames still update labels and the 3D terrain depth pass)
+    app = shots.App(exe, test_dir, args.size, args.terrain3d, logpath, args.display, args.window, args.draw)
     try:
         for cmd, seq in items:
             if cmd:
@@ -547,9 +535,9 @@ def main():
     r.add_argument("--frames", type=int, default=0,
                    help="wait K frames per step instead of `wait complete` (tiles still loading, fades running)")
     r.add_argument("--size", default="1600x1000", help="Xvfb screen size; window is half width x 0.9 height")
-    r.add_argument("--terrain3d", action="store_true", help="enable 3D terrain (default off; implies --draw)")
-    r.add_argument("--draw", action="store_true", help="draw frames (default: GL draw calls are no-ops via "
-                   "LD_PRELOAD nodraw.so; label placement doesn't need them)")
+    r.add_argument("--terrain3d", action="store_true", help="enable 3D terrain (default off)")
+    r.add_argument("--draw", action="store_true", help="draw frames (default: app's `draw off` - frames update"
+                   " labels and the 3D terrain depth pass but draw nothing; label placement doesn't need drawing)")
     r.add_argument("--display", help="run on this X display (e.g. :0, GPU GL) instead of Xvfb (llvmpipe)")
     r.add_argument("--window", help="window size WxH in px (default half screen width x 0.9 height); w/ --display :0"
                    " (3840x2400, pixel scale 2.03), 1707x1920 gives the same map as Xvfb's default (800x900, 0.95)")

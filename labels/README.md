@@ -40,12 +40,11 @@ testing/labels/stability.py score /tmp/st/a /tmp/st/b        # rescore saved dum
   to `OUT/{a,b}/rN/NAME/NNN.json`.
 - Each step waits for `wait complete` (settled placement; tiles loaded, fades done). `--frames K` waits only K
   frames per step after the first (tiles may still be loading, fades running), closer to a real gesture.
-- No drawing by default: `nodraw.c`, built to `build/nodraw.so` on first use and loaded w/ `LD_PRELOAD`, makes GL
-  draw calls, clears and blits no-ops. The app runs its normal frame loop (tile building, placement, fades), but
-  llvmpipe under Xvfb rasterizes nothing. Same results as drawing (tilt60 pan identical within A/A noise), about
-  4x faster (tilt60 pan 44 s vs ~190 s). `--draw` turns drawing back on, e.g. for screenshots. `--terrain3d`
-  implies `--draw`, since labels use the GPU terrain depth pass, so test w/ 3D terrain off and check terrain
-  separately.
+- No drawing by default: the app's automation command `draw off` - frames run the normal update (tile building,
+  placement, fades, and the 3D terrain depth pass, which runs in `Scene::update()`) but draw nothing (no map render,
+  no blits, no buffer swap), so llvmpipe under Xvfb rasterizes almost nothing. Same results as drawing, about 4x
+  faster (tilt60 pan 44 s vs ~190 s, measured w/ the earlier `nodraw.c` GL shim, which also broke the terrain depth
+  pass). Works w/ `--terrain3d`. `--draw` draws every frame.
 - `--display :0` (GPU) and `--window` as in `shots.py` (see `../shots/README.md`); results depend on pixel scale,
   so compare only runs on the same display and window. Not needed w/o drawing.
 - `--repeat N` runs each executable N times (sequentially; a and b run in parallel); the report gives mean

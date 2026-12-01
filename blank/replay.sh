@@ -8,7 +8,8 @@
 #   command (limit: its duration + STALL_SECS); TILES_RECORD=1: fetch tiles missing from store from live servers and add them
 #  SEGMENTS="<name> ...": run only these segments (e.g. "lyon14")
 #  SCENE_UPDATES="<path>=<value> ...": scene updates before the segments (e.g. tile URL; see below)
-#  NODRAW=1: no GL drawing (LD_PRELOAD testing/labels/nodraw.c), much faster frames under Xvfb
+#  DRAW=1: draw frames (default: app's `draw off` - frames update map (incl. 3D terrain depth pass) w/o drawing;
+#   much faster under Xvfb (llvmpipe), and the blank metric is tile coverage, not pixels)
 #  NETSHAPE="<one-way latency ms> <down kbit/s> <up kbit/s>": netshape.py link (default "50 8000 2000")
 # Recorded-gesture replay (wheel zoom ~7 levels/s, 0.23 s flings, 1-1.5 s pauses; from manual session input
 #  log) in three segments; each segment: fresh view, wait complete, `blank start`, gestures, wait complete,
@@ -41,13 +42,7 @@ fi
 FIFO="$OUT/fifo"; rm -f "$FIFO"; mkfifo "$FIFO"
 PROXYENV=(http_proxy=http://127.0.0.1:$PORT https_proxy=http://127.0.0.1:$PORT)
 [ "${NET:-}" = direct ] && [ -z "$TSRV" ] && PROXYENV=()
-# NODRAW=1: GL draw calls are no-ops (../labels/nodraw.c) - no llvmpipe rasterization, so frames are fast; tile
-#  loading and the blank metric (tile coverage, not pixels) don't need drawing (but 3D terrain's depth pass does)
-NODRAWENV=()
-if [ -n "${NODRAW:-}" ]; then
-  gcc -O2 -shared -fPIC -o build/nodraw.so testing/labels/nodraw.c && NODRAWENV=(LD_PRELOAD="$PWD/build/nodraw.so")
-fi
-env "${PROXYENV[@]}" "${NODRAWENV[@]}" ASCEND_URL_TIMING="$OUT/urltiming.txt" \
+env "${PROXYENV[@]}" ASCEND_URL_TIMING="$OUT/urltiming.txt" \
   xvfb-run -a -s "-screen 0 1600x1000x24" "$EXE" --automation "$FIFO" "${TDARG[@]}" --terrain_3d.enabled false "$@" \
   > "$OUT/app.log" 2>&1 &
 APP=$!
@@ -56,6 +51,7 @@ apppid() {  # the ascend process (not xvfb-run) started w/ our FIFO
   for p in $(pgrep -x ascend); do tr '\0' ' ' < /proc/$p/cmdline | grep -q -- "--automation $FIFO" && echo $p; done
 }
 $U set autodump off > /dev/null
+[ -z "${DRAW:-}" ] && $U draw off > /dev/null
 if [ -n "$TSRV" ]; then
   $U scene sources.osm.url "http://127.0.0.1:$TPORT/osm/{z}/{x}/{y}" > /dev/null
   $U scene sources.elevation.url "http://127.0.0.1:$TPORT/elev/{z}/{y}/{x}" > /dev/null

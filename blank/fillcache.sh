@@ -29,10 +29,11 @@ WORK=$(mktemp -d); TD=$WORK/testdir; mkdir -p $TD; cp -r "$CACHE" $TD/cache
 cd "$S/../.."  # repo root
 FIFO=$WORK/fifo; mkfifo $FIFO
 xvfb-run -a -s "-screen 0 1600x1000x24" build/Release/ascend --automation $FIFO --test-dir $TD \
-  --terrain_3d.enabled false --tile_retain_levels 0 > $WORK/app.log 2>&1 &
+  --terrain_3d.enabled false > $WORK/app.log 2>&1 &
 APP=$!
 U="testing/uidrive.sh $FIFO"
 $U set autodump off > /dev/null
+$U draw off > /dev/null  # only loading tiles into the cache
 echo "$VIEWS" | while read -r lng lat z; do
   [ -z "$lng" ] && continue
   $U view $lng $lat $z > /dev/null
