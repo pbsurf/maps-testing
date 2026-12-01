@@ -10,6 +10,7 @@ root.
 SEQS: app automation commands (e.g. `scene ...`), one per line, plus
   zoom NAME LNG LAT Z0 Z1 STEP [ROTATION TILT]          zoom from Z0 to Z1 (either direction) in STEP increments
   pan NAME LNG0 LAT0 LNG1 LAT1 ZOOM STEPS [ROTATION TILT] pan in STEPS steps
+  drag NAME LNG LAT ZOOM ROTATION TILT X0,Y0 X1,Y1 SECS  real drag gesture (window px), labels every frame
 Lines starting w/ # are comments.
 """
 
@@ -27,6 +28,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import shots  # noqa: E402  (App: ascend under Xvfb w/ --automation)
 
 DEFAULT_EXE = shots.DEFAULT_EXE
+NODRAW_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nodraw.c")
+NODRAW_SO = os.path.join("build", "nodraw.so")
+
+
+def nodraw_shim():
+    """build (if needed) and return path of the LD_PRELOAD shim that makes GL draw calls no-ops"""
+    if not os.path.exists(NODRAW_SO) or os.path.getmtime(NODRAW_SO) < os.path.getmtime(NODRAW_SRC):
+        os.makedirs(os.path.dirname(NODRAW_SO), exist_ok=True)
+        if os.system(f"gcc -O2 -shared -fPIC -o {NODRAW_SO} {NODRAW_SRC}") != 0:
+            die("building nodraw.so failed")
+    return os.path.abspath(NODRAW_SO)
 
 
 def die(msg):
@@ -67,6 +79,12 @@ def parse_seqs(path):
                     views = [f"{lng0 + (lng1 - lng0)*ii/n:.7f} {lat0 + (lat1 - lat0)*ii/n:.7f} {zoom} {rt[0]} {rt[1]}"
                              for ii in range(n + 1)]
                     items.append((None, (name, views)))
+                elif w[0] == "drag":
+                    if len(w) != 10:
+                        raise ValueError
+                    name = w[1]
+                    view = " ".join(w[2:7])
+                    items.append((None, (name, {"view": view, "from": w[7], "to": w[8], "secs": float(w[9])})))
                 else:
                     items.append((line, None))
             except ValueError:
@@ -78,7 +96,9 @@ def capture(exe, items, outdir, test_dir, args, errors):
     """run sequences w/ one app instance, dumps to outdir/NAME/NNN.json"""
     os.makedirs(outdir, exist_ok=True)
     logpath = os.path.join(outdir, "app.log")
-    app = shots.App(exe, test_dir, args.size, args.terrain3d, logpath)
+    # no drawing (GL draw calls are no-ops) unless --draw or 3D terrain (labels use the terrain depth pass)
+    preload = None if (args.draw or args.terrain3d) else nodraw_shim()
+    app = shots.App(exe, test_dir, args.size, args.terrain3d, logpath, args.display, args.window, preload)
     try:
         for cmd, seq in items:
             if cmd:
@@ -90,6 +110,18 @@ def capture(exe, items, outdir, test_dir, args, errors):
             seqdir = os.path.join(outdir, name)
             os.makedirs(seqdir, exist_ok=True)
             t0 = time.time()
+            if isinstance(views, dict):  # drag gesture, labels dumped every frame
+                g = views
+                app.send("view " + g["view"])
+                app.send(f"wait complete {args.timeout}", timeout=args.timeout + 30)
+                app.send("labels record " + os.path.abspath(seqdir))
+                status, out = app.send(f"drag {g['from']} {g['to']} {g['secs']}", timeout=g["secs"] + 30)
+                if status != "ok":
+                    errors.append(f"{exe}: {name}: drag: {status} {out}")
+                app.send(f"wait complete {args.timeout}", timeout=args.timeout + 30)  # fling, fades
+                status, out = app.send("labels record stop")
+                log(f"{seqdir}: drag, {out}, {time.time() - t0:.1f} s")
+                continue
             for ii, view in enumerate(views):
                 app.send("view " + view)
                 # first step always settled, so all sequences start from the same state
@@ -198,6 +230,47 @@ def load_seq(seqdir):
     return steps
 
 
+def quads(l):
+    return [list(zip(q[0::2], q[1::2])) for q in l["obbs"]]
+
+
+def quads_intersect(a, b):
+    """separating axis test for two convex quads (lists of 4 points), w/ 0.5 px tolerance"""
+    for poly in (a, b):
+        for ii in range(4):
+            (x0, y0), (x1, y1) = poly[ii], poly[(ii + 1) % 4]
+            nx, ny = y0 - y1, x1 - x0
+            n = math.hypot(nx, ny) or 1
+            pa = [(px*nx + py*ny)/n for px, py in a]
+            pb = [(px*nx + py*ny)/n for px, py in b]
+            if max(pa) <= min(pb) + 0.5 or max(pb) <= min(pa) + 0.5:
+                return False
+    return True
+
+
+def count_overlaps(d):
+    """shown labels on screen overlapping another shown label (not their parent/child)"""
+    shown = [l for l in d["labels"] if is_shown(l) and on_screen((l["x"], l["y"]), d["camera"]) and l["obbs"]]
+    for l in shown:
+        qs = quads(l)
+        l["_q"] = qs
+        xs = [p[0] for q in qs for p in q]
+        ys = [p[1] for q in qs for p in q]
+        l["_bb"] = (min(xs), min(ys), max(xs), max(ys))
+    n = 0
+    for ii, l in enumerate(shown):
+        for o in shown:
+            if o is l or o.get("id") == l.get("parent") or l.get("id") == o.get("parent"):
+                continue
+            a, b = l["_bb"], o["_bb"]
+            if a[0] >= b[2] or b[0] >= a[2] or a[1] >= b[3] or b[1] >= a[3]:
+                continue
+            if any(quads_intersect(qa, qb) for qa in l["_q"] for qb in o["_q"]):
+                n += 1
+                break
+    return n
+
+
 def on_screen(pt, cam):
     return 0 <= pt[0] < cam["width"] and 0 <= pt[1] < cam["height"]
 
@@ -216,25 +289,93 @@ def match(l, d):
 
 BLINK_STEPS = 3
 
+# causes of unexpected vanishes (see vanish_cause()); only new_higher is "justified"
+CAUSES = ["new_higher", "freed_higher", "new_same", "new_lower", "old", "hidden", "gone"]
+
+
+def in_dump(o, d):
+    """o (from another dump) has a counterpart in d, shown or not (e.g. occluded)"""
+    if "mx" not in o:
+        return False
+    p = d["proj"](o["mx"], o["my"])
+    return any(l["key"] == o["key"] and "mx" in l and math.dist(p, (l["x"], l["y"])) <= max(o["w"], 32)
+               for l in d["labels"])
+
+
+def translated_quads(l, pos):
+    dx, dy = pos[0] - l["x"], pos[1] - l["y"]
+    return [[(x + dx, y + dy) for x, y in q] for q in quads(l)]
+
+
+def vanish_cause(l, d0, d1):
+    """why shown label l (dump d0) isn't shown in d1: overlapped in d1 by a shown label that wasn't shown in d0
+    (new_higher/new_same/new_lower: its int priority vs l's; freed_higher: higher priority but already in d0,
+    hidden, e.g. by a label that vanished), only by labels already shown in d0 (old), or by no
+    shown label: still in d1 but hidden (hidden: repeat distance, parent, depth/screen) or not in d1 at all (gone:
+    killed by the tile's LabelCollider, or tile replaced)"""
+    p = d1["proj"](l["mx"], l["my"])
+    twin = None  # l's counterpart in d1 (not shown)
+    for o in d1["labels"]:
+        if o["key"] == l["key"] and "mx" in o and math.dist(p, (o["x"], o["y"])) <= max(l["w"], 32):
+            if twin is None or math.dist(p, (o["x"], o["y"])) < math.dist(p, (twin["x"], twin["y"])):
+                twin = o
+    lq = quads(twin) if twin and twin["obbs"] else translated_quads(l, p)
+    if twin:  # icon and its text are shown or hidden together: include the other's box
+        lq += [q for o in d1["labels"] if (o.get("id") == twin.get("parent") or o.get("parent") == twin.get("id"))
+               and o is not twin for q in quads(o)]
+    if not lq:
+        return "hidden" if twin else "gone"
+    xs = [pt[0] for q in lq for pt in q]
+    ys = [pt[1] for q in lq for pt in q]
+    bb = (min(xs), min(ys), max(xs), max(ys))
+    related = {twin.get("id"), twin.get("parent")} if twin else set()
+    over = []
+    for o in d1["labels"]:
+        if not is_shown(o) or not o["obbs"] or o is twin or o.get("id") in related or o.get("parent") in related - {-1}:
+            continue
+        oq = quads(o)
+        oxs = [pt[0] for q in oq for pt in q]
+        oys = [pt[1] for q in oq for pt in q]
+        if bb[0] >= max(oxs) or min(oxs) >= bb[2] or bb[1] >= max(oys) or min(oys) >= bb[3]:
+            continue
+        if any(quads_intersect(qa, qb) for qa in lq for qb in oq):
+            over.append(o)
+    if not over:
+        return "hidden" if twin else "gone"
+    new = [o for o in over if "mx" not in o or not match(o, d0)]
+    if not new:
+        return "old"
+    pr = min(int(o["prio"]) for o in new)
+    if pr < int(l["prio"]):
+        hi = [o for o in new if int(o["prio"]) < int(l["prio"])]
+        return "freed_higher" if all(in_dump(o, d0) for o in hi) else "new_higher"
+    return "new_same" if pr == int(l["prio"]) else "new_lower"
+
 
 def score_seq(steps, worst=None):
     """stability metrics for consecutive dumps of one sequence (only labels on screen in both dumps count):
       shown: mean shown labels on screen per step
+      overlap: mean shown labels per step overlapping another shown label (OBBs; parent/child pairs excluded)
       vanish: label shown at t, not at t+1 (no shown label w/ same key within match radius)
       appear: the reverse
       unexpected: vanish while zooming in or panning, appear while zooming out or panning (zooming in should
         only add labels, zooming out only remove them)
       blink: vanish at t, back (same key and place) within BLINK_STEPS steps
-      jump: label still shown at t+1 but moved by > 2 px relative to the map (other candidate, anchor change)
+      jump: matched label at t+1 has a different world position (> 2 px apart, e.g. other candidate of a line)
       key_vanish: text shown at t, none of its labels shown at t+1 (other labels w/ the text not on screen)
+      unjust: unexpected vanish not caused by a newly shown, higher priority label overlapping it, i.e. all
+        changes that a stable placement could avoid, not just blinks; v_<cause>: unexpected vanishes by cause
+        (vanish_cause())
     counts are totals over the sequence; *_rate: per 100 shown labels per step
     """
-    m = dict(steps=len(steps), shown=0.0, vanish=0, appear=0, unexpected=0, blink=0, jump=0, key_vanish=0)
+    m = dict(steps=len(steps), shown=0.0, overlap=0.0, vanish=0, appear=0, unexpected=0, blink=0, jump=0, key_vanish=0,
+             unjust=0, **{"v_" + c: 0 for c in CAUSES})
     if not steps:
         return m
     for d in steps:
         m["shown"] += sum(1 for l in d["labels"] if is_shown(l) and on_screen((l["x"], l["y"]), d["camera"]))
     m["shown"] /= len(steps)
+    m["overlap"] = statistics.fmean(count_overlaps(d) for d in steps)
 
     def event(what, l):
         if worst is not None:
@@ -256,13 +397,19 @@ def score_seq(steps, worst=None):
                     continue
                 mt = match(l, dst)
                 if mt:
-                    if what == "vanish" and mt[1] > 2:
+                    o = mt[0]
+                    if what == "vanish" and math.dist(dst["proj"](l["mx"], l["my"]), dst["proj"](o["mx"], o["my"])) > 2:
                         m["jump"] += 1
                     continue
                 m[what] += 1
                 if unexpected:
                     m["unexpected"] += 1
                     event(what, l)
+                    if what == "vanish":
+                        cause = vanish_cause(l, d0, d1)
+                        m["v_" + cause] += 1
+                        if cause != "new_higher":
+                            m["unjust"] += 1
                 if what == "vanish":
                     if any(match(l, steps[tt]) for tt in range(t + 2, min(t + 2 + BLINK_STEPS, len(steps)))):
                         m["blink"] += 1
@@ -272,13 +419,13 @@ def score_seq(steps, worst=None):
             if what == "vanish":
                 m["key_vanish"] += len(keys_lost)
     trans = max(len(steps) - 1, 1)
-    for k in ("vanish", "appear", "unexpected", "blink", "jump", "key_vanish"):
+    for k in ("vanish", "appear", "unexpected", "blink", "jump", "key_vanish", "unjust"):
         m[k + "_rate"] = 100.0*m[k]/trans/max(m["shown"], 1)
     return m
 
 
-METRICS = ["shown", "vanish", "appear", "unexpected", "blink", "jump", "key_vanish", "unexpected_rate",
-           "blink_rate"]
+METRICS = ["shown", "overlap", "vanish", "appear", "unexpected", "blink", "jump", "key_vanish", "unjust",
+           "unexpected_rate", "unjust_rate", "blink_rate"] + ["v_" + c for c in CAUSES]
 
 
 def score_run(rundir, worst=None):
@@ -312,7 +459,11 @@ def summarize(paths, names=None, nworst=15):
         for r in runs:
             seqs += [s for s in r if s not in seqs]
     lines = []
-    names = names or [os.path.basename(os.path.normpath(p)) for p in paths]
+    if not names:  # last path component, w/ its parent for run output folders (OUT/a, OUT/b)
+        names = []
+        for p in paths:
+            parts = os.path.normpath(p).split(os.sep)
+            names.append("/".join(parts[-2:]) if parts[-1] in ("a", "b") else parts[-1])
     for ii, (name, runs) in enumerate(zip(names, per)):
         lines.append(f"{name}: {paths[ii]} ({len(runs)} runs)")
     lines.append("unexpected: vanish on zoom in/pan, appear on zoom out/pan; blink: gone and back within "
@@ -396,7 +547,12 @@ def main():
     r.add_argument("--frames", type=int, default=0,
                    help="wait K frames per step instead of `wait complete` (tiles still loading, fades running)")
     r.add_argument("--size", default="1600x1000", help="Xvfb screen size; window is half width x 0.9 height")
-    r.add_argument("--terrain3d", action="store_true", help="enable 3D terrain (default off)")
+    r.add_argument("--terrain3d", action="store_true", help="enable 3D terrain (default off; implies --draw)")
+    r.add_argument("--draw", action="store_true", help="draw frames (default: GL draw calls are no-ops via "
+                   "LD_PRELOAD nodraw.so; label placement doesn't need them)")
+    r.add_argument("--display", help="run on this X display (e.g. :0, GPU GL) instead of Xvfb (llvmpipe)")
+    r.add_argument("--window", help="window size WxH in px (default half screen width x 0.9 height); w/ --display :0"
+                   " (3840x2400, pixel scale 2.03), 1707x1920 gives the same map as Xvfb's default (800x900, 0.95)")
     r.add_argument("--timeout", type=float, default=60, help="secs for wait complete")
     r.add_argument("--test-dir", default="build/shots", help="parent of test folders (a/, b/; tile cache kept)")
     s = sub.add_parser("score", help="score saved dumps")

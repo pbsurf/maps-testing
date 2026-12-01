@@ -31,6 +31,12 @@ updates replace editing scene files; they apply to the views after them, and are
 - The two builds run in parallel, each on its own Xvfb display (`--size`, default 1600x1000, gives an 800x900
   window) and test folder (`--test-dir`, default `build/shots/{a,b}`): everything but the tile cache is deleted
   before each run, so runs start w/ default config and map sources; the cache keeps later runs fast.
+- `--display :0` runs the app(s) on that X display instead of Xvfb: GPU GL on this VM (Xvfb uses llvmpipe
+  software GL, about 5x slower for label stability runs), but a window opens on the desktop. The default
+  window is half screen width x 0.9 height and the pixel scale comes from the screen width (`:0`, 3840x2400:
+  1920x2160 at 2.03; Xvfb default: 800x900 at 0.95), so results differ from Xvfb runs: tiles are built for the
+  pixel scale, and text is relatively larger at 2.03 (fewer label candidates). `--window WxH` sets the window
+  size (`--ui.position`), e.g. 1707x1920 for the same map area as Xvfb.
 - 3D terrain is off (`--terrain_3d.enabled false`, which also skips the prompt on the first tilted view);
   `--terrain3d` turns it on.
 - Tiles are live, so runs aren't fully repeatable: running the same build twice (A/A) gave identical images
