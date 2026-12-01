@@ -13,6 +13,10 @@ from the app and tangram-es afterwards. Apply to a build used only for measureme
     `TileManager::getWantedTiles()` (tiles wanted for the view, used for nonfinal area)
   - `NETEXP_*` env switches: `NETEXP_NODETACH`, `NETEXP_FIFO`, `NETEXP_NOABORT` (aedd2085 parts off),
     `NETEXP_MAXACTIVE=<n>` (UrlClient max requests in flight)
+- `tangram-es-tiletiming.patch` (base tangram-es `a5f21d814`, 2026-12-01): env `TILETIMING=1` prints a `TT` line
+  per completed tile task to stderr: source, tile, visible, frames and ms from dispatch until data done (own
+  source, first raster), build start, build duration, picked up by TileManager; `q` = worker queue length at
+  build start. Analysis: per source p50/p90 of each phase (2026-12-01 session used a small Python script)
 - `explore-measurement.patch` (base explore `df638d0`):
   - automation `netstats [reset]` (above counters), `blank mark` (pauses: per pause secs until clear / final /
     settled), nonfinal area (not covered by a tile wanted for the view) in `blank` reports

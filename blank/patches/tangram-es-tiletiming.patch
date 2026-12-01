@@ -1,0 +1,139 @@
+diff --git a/core/include/tangram/tile/tileTask.h b/core/include/tangram/tile/tileTask.h
+index 781d110a3..4b779cbb6 100644
+--- a/core/include/tangram/tile/tileTask.h
++++ b/core/include/tangram/tile/tileTask.h
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #pragma once
+ 
+ #include "tile/tileID.h"
+@@ -20,6 +21,8 @@ struct TileData;
+ 
+ 
+ class Texture;
++inline double tileTimingNow() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
+ 
+ /* Data for one tile of one source, loaded by the source's DataSources; shared by TileTasks needing it, e.g.,
+  *  raster used by tiles of several sources (TileSource::getDataTask() deduplicates) */
+@@ -64,6 +67,7 @@ public:
+     // TileManager::loadTiles() call that started loading (0 if not loaded by TileManager, e.g. offline download):
+     //  network request priority (HttpOptions::priority), so newest are sent first
+     uint64_t loadBatch = 0;
++    double tDone = 0;  // TILETIMING
+ 
+ protected:
+ 
+@@ -133,6 +137,11 @@ public:
+     // running on main thread when the tile is added to TileSet
+     void complete();
+ 
++    // TILETIMING
++    double tDispatch = 0, tBuildStart = 0, tBuildEnd = 0, tData = 0;
++    uint64_t frameDispatch = 0;
++    int queueAtBuild = 0;
++
+ protected:
+ 
+     void setReady();
+diff --git a/core/src/data/rasterSource.cpp b/core/src/data/rasterSource.cpp
+index d10bc1416..cf65a9603 100644
+--- a/core/src/data/rasterSource.cpp
++++ b/core/src/data/rasterSource.cpp
+@@ -87,6 +87,7 @@ std::shared_ptr<DataTask> RasterSource::getDataTask(TileID _tileId) {
+         if (task->texture) {
+             task->startedLoading();
+             task->finishedLoading();
++            task->tDone = -1;  // TILETIMING: from texture cache
+         }
+     }
+     return task;
+diff --git a/core/src/tile/tileManager.cpp b/core/src/tile/tileManager.cpp
+index 965541960..a03f67c33 100644
+--- a/core/src/tile/tileManager.cpp
++++ b/core/src/tile/tileManager.cpp
+@@ -16,6 +16,9 @@
+ 
+ namespace Tangram {
+ 
++static uint64_t s_ttFrame = 0;
++static bool s_ttOn = getenv("TILETIMING") != nullptr;
++
+ #define MAX_TILE_SETS 64
+ 
+ struct TileManager::TileEntry {
+@@ -64,6 +67,15 @@ struct TileManager::TileEntry {
+     // Complete task when it has a tile ready
+     bool completeTileTask() {
+         if (bool(task) && task->isReady()) {
++            if (s_ttOn) {
++                double now = tileTimingNow(), t0 = task->tDispatch;
++                double tdat = task->data()[0]->tDone, trast = task->data().size() > 1 ? task->data()[1]->tDone : 0;
++                auto ms = [&](double t) { return t > 0 ? (t - t0)*1000 : t; };
++                fprintf(stderr, "TT %s %s vis %d cover %d frames %d data %.1f raster %.1f build0 %.1f build %.1f done %.1f q %d\n",
++                    task->source()->name().c_str(), task->tileId().toString().c_str(), int(m_visible), int(m_keep),
++                    int(s_ttFrame - task->frameDispatch), ms(tdat), ms(trast), ms(task->tBuildStart),
++                    (task->tBuildEnd - task->tBuildStart)*1000, (now - t0)*1000, task->queueAtBuild);
++            }
+             task->complete();
+             task->release();
+             tile = task->getTile();
+@@ -237,6 +249,7 @@ bool TileManager::updateTileSets(const View& _view) {
+ bool TileManager::updateTileSets(const ViewState& _view) {
+ 
+     m_tiles.clear();
++    ++s_ttFrame;
+     m_tilesInProgress = 0;
+     m_tileSetChanged = false;
+     m_numWantedTiles = m_numWantedReady = 0;
+@@ -512,6 +525,8 @@ void TileManager::loadTiles() {
+             data->source()->loadTileData(data, m_dataCallback);
+         }
+         if (!task->isQueued()) {
++            task->tDispatch = tileTimingNow();
++            task->frameDispatch = s_ttFrame;
+             task->setQueued();
+             m_workers.enqueue(task);
+         }
+diff --git a/core/src/tile/tileTask.cpp b/core/src/tile/tileTask.cpp
+index 21e771d30..490d741b2 100644
+--- a/core/src/tile/tileTask.cpp
++++ b/core/src/tile/tileTask.cpp
+@@ -18,7 +18,7 @@ void DataTask::startedLoading() {
+ void DataTask::finishedLoading() {
+     // failed data is canceled, so it is requested again by the next TileTask needing it
+     State expected = State::loading;
+-    m_state.compare_exchange_strong(expected, hasData() ? State::done : State::canceled);
++    if (m_state.compare_exchange_strong(expected, hasData() ? State::done : State::canceled)) { tDone = tileTimingNow(); }
+ }
+ 
+ TileTask::TileTask(std::vector<std::shared_ptr<DataTask>>&& _data) :
+@@ -71,6 +71,8 @@ void TileTask::release() {
+ }
+ 
+ void TileTask::process(TileBuilder& _tileBuilder) {
++    tBuildStart = tileTimingNow();
++    for (auto& data : m_data) { tData = std::max(tData, data->tDone); }
+ 
+     for (auto& data : m_data) {
+         if (data->source()->isRaster()) { static_cast<RasterSource*>(data->source())->decode(*data); }
+@@ -91,6 +93,7 @@ void TileTask::process(TileBuilder& _tileBuilder) {
+         m_tile->rasters().emplace_back(data->tileId(), texture);
+     }
+     _tileBuilder.build(*m_tile, *tileData, *source);
++    tBuildEnd = tileTimingNow();
+     setReady();
+ }
+ 
+diff --git a/core/src/tile/tileWorker.cpp b/core/src/tile/tileWorker.cpp
+index 90e796f6b..6a8e11dd9 100644
+--- a/core/src/tile/tileWorker.cpp
++++ b/core/src/tile/tileWorker.cpp
+@@ -102,6 +102,7 @@ std::shared_ptr<TileTask> TileWorker::takeTask() {
+     if (best == m_queue.end()) { return nullptr; }
+     auto task = std::move(*best);
+     m_queue.erase(best);
++    task->queueAtBuild = m_queue.size();  // TILETIMING
+     return task;
+ }
+ 
