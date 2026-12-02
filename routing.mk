@@ -20,7 +20,7 @@ MODULE_SOURCES = \
   tangram-es/tests/src/gl_mock.cpp \
   tangram-es/tests/src/mockPlatform.cpp
 
-MODULE_INC_PRIVATE = tangram-es/tests/src tangram-es/platforms/common/fontstash
+MODULE_INC_PRIVATE = tangram-es/tests/src $(STYLUSLABS_DEPS)/nanovgXC/src
 
 include $(ADD_MODULE)
 
