@@ -7,6 +7,8 @@
 //   (copied below as refStats) exactly, including the Waypoint::dist and Location::spd values it sets
 //  2. incremental calculation (one persistent TrackStats, points added one at a time as when recording) matches
 //   a full calculation on the same points exactly, after every added point (or every Nth for long tracks)
+//  3. w/ windowSecs > 0, recentAscent etc. match sums over the vertical steps of the original loop within the
+//   window, for full and incremental calculation
 #define GPXFILE_STANDALONE
 #include "../../app/src/gpxfile.cpp"
 #include "../../styluslabs/pugixml/src/pugixml.cpp"
@@ -33,7 +35,11 @@ double lngLatDist(LngLat r1, LngLat r2)
 
 // the stats loop from MapsTracks::updateStats() before TrackStats was split out (commit a619429), unchanged
 //  except for taking isTrack, hasSpeed, speedInvTau as args and returning results in a TrackStats
-static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSpeed, double speedInvTau = 0.5)
+// vertical step from refStats(): time of point where step was counted, vertical change, time for change
+struct RefStep { double time, vert, dt; };
+
+static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSpeed, double speedInvTau = 0.5,
+    std::vector<RefStep>* steps = NULL)
 {
   double movingTime = 0;  //isTrack ? 0 : totalTime;
   double trackDist = 0, trackAscent = 0, trackDescent = 0, ascentTime = 0, descentTime = 0;
@@ -85,6 +91,7 @@ static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSp
       trackDescent += std::min(0.0, vert);
       ascentTime += vert > 0 ? vertdt : 0;
       descentTime += vert < 0 ? vertdt : 0;
+      if(steps) steps->push_back({loc.time, vert, vertdt});  // added for test 3
       prevVertLoc = ii;
     }
   }
@@ -118,6 +125,10 @@ static bool compare(const char* name, const TrackStats& a, const std::vector<Way
   cmp("trackDescent", a.trackDescent, b.trackDescent);
   cmp("ascentTime", a.ascentTime, b.ascentTime);
   cmp("descentTime", a.descentTime, b.descentTime);
+  cmp("recentAscent", a.recentAscent, b.recentAscent);
+  cmp("recentDescent", a.recentDescent, b.recentDescent);
+  cmp("recentAscentTime", a.recentAscentTime, b.recentAscentTime);
+  cmp("recentDescentTime", a.recentDescentTime, b.recentDescentTime);
   if(pa.size() != pb.size())
     err += fstring(" npts: %d != %d;", int(pa.size()), int(pb.size()));
   else {
@@ -136,18 +147,38 @@ static bool compare(const char* name, const TrackStats& a, const std::vector<Way
   return false;
 }
 
-static void testTrack(const std::string& name, const std::vector<Waypoint>& orig, bool isTrack, bool hasSpeed)
+// expected recentAscent etc. from refStats() steps
+static void refRecent(TrackStats& ref, const std::vector<RefStep>& steps, const std::vector<Waypoint>& locs,
+    double windowSecs)
 {
-  // 1. full calculation vs. original
+  if(locs.empty() || windowSecs <= 0) return;
+  double tmin = locs.back().loc.time - windowSecs;
+  for(const RefStep& step : steps) {
+    // fraction of step (over step.dt ending at step.time) inside window
+    double f = step.time <= tmin ? 0 : step.dt > step.time - tmin ? (step.time - tmin)/step.dt : 1;
+    if(!(f > 0)) continue;
+    ref.recentAscent += f*std::max(0.0, step.vert);
+    ref.recentDescent += f*std::min(0.0, step.vert);
+    ref.recentAscentTime += step.vert > 0 ? f*step.dt : 0;
+    ref.recentDescentTime += step.vert < 0 ? f*step.dt : 0;
+  }
+}
+
+static void testTrack(const std::string& name, const std::vector<Waypoint>& orig, bool isTrack, bool hasSpeed,
+    double windowSecs = 0)
+{
+  // 1. full calculation vs. original (and 3. recentAscent etc. for full calculation)
   std::vector<Waypoint> ptsRef(orig), ptsNew(orig);
-  TrackStats ref = refStats(ptsRef, isTrack, hasSpeed);
-  TrackStats full = TrackStats(isTrack, hasSpeed).update(ptsNew);
+  std::vector<RefStep> steps;
+  TrackStats ref = refStats(ptsRef, isTrack, hasSpeed, 0.5, &steps);
+  refRecent(ref, steps, ptsRef, windowSecs);
+  TrackStats full = TrackStats(isTrack, hasSpeed, 0.5, windowSecs).update(ptsNew);
   compare((name + " full vs. original").c_str(), full, ptsNew, ref, ptsRef);
 
   // 2. incremental vs. full, adding one point at a time; full calc is O(n) so check every Nth point for long
   //  tracks (and always the last few)
   size_t step = std::max(size_t(1), orig.size()/500);
-  TrackStats incr(isTrack, hasSpeed);
+  TrackStats incr(isTrack, hasSpeed, 0.5, windowSecs);
   std::vector<Waypoint> ptsIncr;
   bool ok = true;
   for(size_t ii = 0; ii < orig.size() && ok; ++ii) {
@@ -157,13 +188,17 @@ static void testTrack(const std::string& name, const std::vector<Waypoint>& orig
     if(ii % 7 == 3) res = incr.update(ptsIncr);
     if(ii % step == 0 || ii + 3 >= orig.size()) {
       std::vector<Waypoint> ptsFull(orig.begin(), orig.begin() + ii + 1);
-      TrackStats full = TrackStats(isTrack, hasSpeed).update(ptsFull);
+      TrackStats full = TrackStats(isTrack, hasSpeed, 0.5, windowSecs).update(ptsFull);
       ok = compare(fstring("%s incremental (%d pts)", name.c_str(), int(ii+1)).c_str(), res, ptsIncr, full, ptsFull);
     }
   }
-  fprintf(stderr, "%s %s: %d pts, %s, dist %.1f m (raw %.1f m), moving %.0f s, ascent %.1f m, descent %.1f m\n",
+  fprintf(stderr, "%s %s: %d pts, %s, dist %.1f m (raw %.1f m), moving %.0f s, ascent %.1f m, descent %.1f m",
       ok ? "ok  " : "FAIL", name.c_str(), int(orig.size()), isTrack ? (hasSpeed ? "track w/ speed" : "track")
       : "route", full.trackDist, full.rawDist, full.movingTime, full.trackAscent, full.trackDescent);
+  if(windowSecs > 0)
+    fprintf(stderr, ", last %.0f s: ascent %.1f m in %.0f s, descent %.1f m in %.0f s", windowSecs,
+        full.recentAscent, full.recentAscentTime, full.recentDescent, full.recentDescentTime);
+  fprintf(stderr, "\n");
 }
 
 // noisy random walk w/ occasional stops, altitude variation and position/altitude errors; spd = 0 if
@@ -211,6 +246,9 @@ int main(int argc, char* argv[])
     testTrack(fstring("synth %u w/ speed", seed), synthTrack(seed, 3000, true), true, true);
     testTrack(fstring("synth %u no errors", seed), synthTrack(seed, 1000, false, false), true, false);
     testTrack(fstring("synth %u route", seed), synthTrack(seed, 1000, false), false, false);
+    // recent ascent/descent (as for recording)
+    testTrack(fstring("synth %u window", seed), synthTrack(seed, 3000, false), true, false, 600);
+    testTrack(fstring("synth %u w/ speed window", seed), synthTrack(seed, 3000, true), true, true, 600);
   }
 
   // movingTimeGps now only uses GPS speed (hasSpeed); previously, speeds estimated by an earlier updateStats()
