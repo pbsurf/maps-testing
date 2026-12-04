@@ -9,6 +9,7 @@
 //   a full calculation on the same points exactly, after every added point (or every Nth for long tracks)
 //  3. w/ windowSecs > 0, recentAscent etc. match sums over the vertical steps of the original loop within the
 //   window, for full and incremental calculation
+//  4. expected results for simple synthetic tracks
 #define GPXFILE_STANDALONE
 #include "../../app/src/gpxfile.cpp"
 #include "../../styluslabs/pugixml/src/pugixml.cpp"
@@ -20,6 +21,7 @@
 #include "ulib/platformutil.h"
 #include "../../tangram-es/core/src/data/properties.cpp"
 #include <random>
+#include <functional>
 
 // marker code in gpxfile.cpp is excluded by GPXFILE_STANDALONE
 UniqueMarkerID::~UniqueMarkerID() {}
@@ -34,7 +36,8 @@ double lngLatDist(LngLat r1, LngLat r2)
 }
 
 // the stats loop from MapsTracks::updateStats() before TrackStats was split out (commit a619429), unchanged
-//  except for taking isTrack, hasSpeed, speedInvTau as args and returning results in a TrackStats
+//  except for taking isTrack, hasSpeed, speedInvTau as args and returning results in a TrackStats, and moving
+//  time limited using TrackStats::minMovingSpeed instead of fixed 10 s
 // vertical step from refStats(): time of point where step was counted, vertical change, time for change
 struct RefStep { double time, vert, dt; };
 
@@ -64,7 +67,7 @@ static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSp
     else if(dist > disterr/2 || ii == locs.size() - 1) {  // be more generous with distance than vert
       double tdist = loc.time - locs[prevDistLoc].loc.time;
       trackDist += dist;
-      movingTime += std::min(10.0, tdist);
+      movingTime += std::min(tdist, std::max(10.0, dist/TrackStats::minMovingSpeed));
 
       if(!hasSpeed) {
         double a = std::exp(-dt*speedInvTau);
@@ -233,8 +236,60 @@ static std::vector<Waypoint> synthTrack(unsigned seed, size_t npts, bool hasSpee
   return pts;
 }
 
+static void expectRange(const std::string& name, const char* fmt, double val, double lo, double hi)
+{
+  bool ok = val >= lo && val <= hi;
+  ++ncheck;
+  if(!ok) ++nfail;
+  fprintf(stderr, "%s %s: ", ok ? "ok  " : "FAIL", name.c_str());
+  fprintf(stderr, fmt, val);
+  fprintf(stderr, " (expected %g to %g)\n", lo, hi);
+}
+
+// straight line east at spd (m/s), 1 s samples, position noise w/ std dev noisem, altitude altfn(t)
+static std::vector<Waypoint> lineTrack(double secs, double spd, float poserr, double noisem, float alterr,
+    std::function<double(double)> altfn, unsigned seed = 1)
+{
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> noise(0, 1);
+  std::vector<Waypoint> pts;
+  double x = 0;
+  for(double t = 0; t <= secs; t += 1) {
+    x += spd;
+    double lat = 46.5 + noisem*noise(rng)/111320;
+    double lng = 1.5 + (x + noisem*noise(rng))/(111320*std::cos(46.5*M_PI/180));
+    pts.emplace_back(Location{1.7E9 + t, lat, lng, poserr, altfn(t), alterr, 0, 0, 0, 0});
+  }
+  return pts;
+}
+
+// append b to a, continuing in time and position
+static void appendTrack(std::vector<Waypoint>& a, std::vector<Waypoint> b)
+{
+  double dt = a.back().loc.time + 1 - b.front().loc.time, dlng = a.back().loc.lng - 1.5;
+  for(auto& p : b) { p.loc.time += dt;  p.loc.lng += dlng; }
+  a.insert(a.end(), b.begin(), b.end());
+}
+
+static void testExpected()
+{
+  auto flat = [](double){ return 100.0; };
+  // slow walk (1 m/s) w/ large position error (15 m): moves are only counted every ~15 m, so previous 10 s limit
+  //  per move gave ~2/3 of actual moving time
+  auto slow = lineTrack(600, 1.0, 15, 2, 5, flat);
+  expectRange("slow walk w/ large poserr: moving time", "%.0f s", TrackStats().update(slow).movingTime, 570, 600);
+  // walk 300 s, stop 600 s, walk 300 s: position noise during stop exceeds distance threshold every 30 - 70 s and
+  //  each such move counts ~10 s (as w/ previous 10 s limit)
+  auto walk = lineTrack(300, 1.4, 5, 1, 5, flat, 2);
+  appendTrack(walk, lineTrack(600, 0, 5, 1, 5, flat, 3));
+  appendTrack(walk, lineTrack(300, 1.4, 5, 1, 5, flat, 4));
+  expectRange("walk w/ 10 min stop: moving time", "%.0f s", TrackStats().update(walk).movingTime, 590, 760);
+}
+
 int main(int argc, char* argv[])
 {
+  testExpected();
+
   // edge cases
   testTrack("empty", {}, true, false);
   testTrack("single point", synthTrack(1, 1, false), true, false);
