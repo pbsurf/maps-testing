@@ -37,7 +37,8 @@ double lngLatDist(LngLat r1, LngLat r2)
 
 // the stats loop from MapsTracks::updateStats() before TrackStats was split out (commit a619429), unchanged
 //  except for taking isTrack, hasSpeed, speedInvTau as args and returning results in a TrackStats, and moving
-//  time limited using TrackStats::minMovingSpeed instead of fixed 10 s
+//  time limited using TrackStats::minMovingSpeed instead of fixed 10 s, and vertical runs counted up to extreme
+//  (incl. current run at end)
 // vertical step from refStats(): time of point where step was counted, vertical change, time for change
 struct RefStep { double time, vert, dt; };
 
@@ -47,7 +48,34 @@ static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSp
   double movingTime = 0;  //isTrack ? 0 : totalTime;
   double trackDist = 0, trackAscent = 0, trackDescent = 0, ascentTime = 0, descentTime = 0;
   double estSpeed = 0, maxSpeed = 0, movingTimeGps = 0, rawDist = 0;
-  size_t prevDistLoc = 0, prevVertLoc = 0;
+  size_t prevDistLoc = 0, prevVertLoc = 0, extVertLoc = 0;
+  int vertDir = 0;
+  double runVert = 0, runTime = 0;
+  auto addVertStep = [&](size_t from, size_t to, bool partial) {
+    const Location& loc = locs[to].loc;
+    double vert = loc.alt - locs[from].loc.alt;
+    double vertdt = 0;
+    if(partial)
+      vertdt = runVert != 0 ? vert*runTime/runVert : 0;
+    else {
+      double verterr = loc.alterr + locs[from].loc.alterr;
+      verterr = verterr > 0 ? verterr : 20;
+      for(size_t jj = from; jj < to; ++jj) {
+        // idea here is to try to exclude flat sections
+        if(std::abs(loc.alt - locs[jj+1].loc.alt) <= verterr) {
+          vertdt = loc.time - locs[jj].loc.time;
+          break;
+        }
+      }
+      runVert += vert;
+      runTime += vertdt;
+    }
+    trackAscent += std::max(0.0, vert);
+    trackDescent += std::min(0.0, vert);
+    ascentTime += vert > 0 ? vertdt : 0;
+    descentTime += vert < 0 ? vertdt : 0;
+    if(steps) steps->push_back({loc.time, vert, vertdt});
+  };
   if(!locs.empty()) locs.front().dist = 0;
   for(size_t ii = 1; ii < locs.size(); ++ii) {
     Location& loc = locs[ii].loc;
@@ -80,24 +108,24 @@ static TrackStats refStats(std::vector<Waypoint>& locs, bool isTrack, bool hasSp
       loc.spd = estSpeed;
     maxSpeed = std::max(double(loc.spd), maxSpeed);
 
+    if(vertDir != 0 && (loc.alt - locs[extVertLoc].loc.alt)*vertDir > 0)
+      extVertLoc = ii;
     verterr = verterr > 0 ? verterr : 20;
     if(std::abs(vert) > verterr) {
-      double vertdt = dt;  //loc.time - locs[prevVertLoc].loc.time;
-      for(size_t jj = prevVertLoc; jj < ii; ++jj) {
-        // idea here is to try to exclude flat sections
-        if(std::abs(loc.alt - locs[jj+1].loc.alt) <= verterr) {
-          vertdt = loc.time - locs[jj].loc.time;
-          break;
-        }
+      if(vert*vertDir < 0) {
+        if(extVertLoc != prevVertLoc)
+          addVertStep(prevVertLoc, extVertLoc, true);
+        runVert = runTime = 0;
+        prevVertLoc = extVertLoc;
       }
-      trackAscent += std::max(0.0, vert);
-      trackDescent += std::min(0.0, vert);
-      ascentTime += vert > 0 ? vertdt : 0;
-      descentTime += vert < 0 ? vertdt : 0;
-      if(steps) steps->push_back({loc.time, vert, vertdt});  // added for test 3
-      prevVertLoc = ii;
+      addVertStep(prevVertLoc, ii, false);
+      vertDir = vert > 0 ? 1 : -1;
+      prevVertLoc = extVertLoc = ii;
     }
   }
+  // current vertical run
+  if(vertDir != 0 && extVertLoc != prevVertLoc)
+    addVertStep(prevVertLoc, extVertLoc, true);
 
   TrackStats res(isTrack, hasSpeed, speedInvTau);
   res.trackDist = trackDist;  res.rawDist = rawDist;  res.movingTime = movingTime;
@@ -284,6 +312,34 @@ static void testExpected()
   appendTrack(walk, lineTrack(600, 0, 5, 1, 5, flat, 3));
   appendTrack(walk, lineTrack(300, 1.4, 5, 1, 5, flat, 4));
   expectRange("walk w/ 10 min stop: moving time", "%.0f s", TrackStats().update(walk).movingTime, 590, 760);
+
+  // hills, 60 m from valley to peak, every 10 min: previously, up to the threshold (sum of altitude errors, or 20 m
+  //  if not available) was lost at each end of every climb and descent
+  for(float alterr : {5.0f, 0.0f}) {
+    auto hills = lineTrack(6000, 1.4, 5, 1, alterr, [](double t){ return 100 - 30*std::cos(2*M_PI*t/600); });
+    TrackStats st = TrackStats().update(hills);
+    std::string name = fstring("hills w/ alterr %.0f: ", alterr);
+    expectRange(name + "ascent", "%.1f m", st.trackAscent, 599, 601);  // 10 cycles of 60 m
+    expectRange(name + "descent", "%.1f m", st.trackDescent, -601, -599);
+  }
+  // climb 100 m in 10 min, 1 hour stop at top (w/ altitude noise), descend: rest of climb up to the peak should get
+  //  climb's rate (not include the stop); time for steps during climb is somewhat low (456 s before this change)
+  {
+    std::mt19937 rng(6);
+    std::normal_distribution<double> noise(0, 2);
+    auto pts = lineTrack(5400, 1.0, 5, 1, 5, [&](double t){
+      return noise(rng) + (t < 600 ? 100 + t/6 : t < 4200 ? 200 : t < 4800 ? 200 - (t - 4200)/6 : 100); });
+    TrackStats st = TrackStats().update(pts);
+    expectRange("climb, stop, descend: ascent", "%.1f m", st.trackAscent, 98, 110);
+    expectRange("climb, stop, descend: ascent time", "%.0f s", st.ascentTime, 440, 700);
+  }
+  // flat w/ altitude noise (std dev 2 m, alterr 5 m)
+  {
+    std::mt19937 rng(5);
+    std::normal_distribution<double> noise(0, 2);
+    auto pts = lineTrack(1800, 1.4, 5, 1, 5, [&](double){ return 100 + noise(rng); });
+    expectRange("flat w/ altitude noise: ascent", "%.1f m", TrackStats().update(pts).trackAscent, 0, 15);
+  }
 }
 
 int main(int argc, char* argv[])
